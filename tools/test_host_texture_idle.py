@@ -40,6 +40,8 @@ struct entry
     uint64_t last_used;
     /* (the ASTC encoder's job a texture waits for: none here) */
     void *astc_job;
+    /* (display.prism_rt: a cutout's mask, freed with its entry) */
+    uint32_t *mask;
 };
 static struct
 {
