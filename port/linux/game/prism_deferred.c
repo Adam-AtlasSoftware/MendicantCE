@@ -150,6 +150,10 @@ enum
 /* (port: xgpu_stream.h's XGPU_GBUFFER_FLAG_TRACE_ONLY: the player's own body
 in first person, traced as a shadow caster, not drawn) */
 #define DRAW_TRACE_ONLY 32ul
+/* (port: xgpu_stream.h's XGPU_GBUFFER_FLAG_OFF_SCREEN: with DRAW_TRACE_ONLY,
+a moving object off the screen, traced as a shadow caster as the window's
+objects are, not drawn) */
+#define DRAW_OFF_SCREEN 64ul
 /* GBUFFER_DRAW's instance of the first-person weapon (xgpu_stream.h's
 XGPU_GBUFFER_INSTANCE_FIRST_PERSON) */
 #define INSTANCE_FIRST_PERSON 0xffffUL
@@ -207,6 +211,9 @@ static struct
 	take now (prism_deferred_body) */
 	boolean body_shadow;
 	unsigned long body_flags;
+	/* the draw flags an object off the screen takes while it is drawn
+	(prism_deferred_off_screen) */
+	unsigned long off_screen_flags;
 	unsigned long view;
 	/* the window's phase sent last (0 none: the light) */
 	unsigned long phase;
@@ -733,7 +740,8 @@ void prism_deferred_object(
 	among the objects whose sun shadows and occlusion PRISM Raster traces) */
 	prism_deferred.draw_flags = (absolute && prism_deferred.raster && (prism_deferred.raster_object_shadows ||
 		prism_deferred.raster_object_occlusion) &&
-		prism_bake_object_static(object_index) ? DRAW_STATIC_SCENERY : 0) | prism_deferred.body_flags;
+		prism_bake_object_static(object_index) ? DRAW_STATIC_SCENERY : 0) | prism_deferred.body_flags |
+		prism_deferred.off_screen_flags;
 	prism_deferred.lightmap = 0;
 	prism_deferred.lightmap_stock = 0;
 	/* (SCENE_INSTANCE: the object's nodes, before its draws) */
@@ -810,6 +818,34 @@ boolean prism_deferred_body_traced(
 	return object && object->object.type == _object_type_biped && object->object.parent_object_index == NONE &&
 		!TEST_FLAG(object->object.damage_flags, _object_dead_bit) &&
 		!TEST_FLAG(object->object.flags, _object_invisible_bit);
+}
+
+/* port: the moving objects off the screen about the camera, traced as
+shadow casters in the G-buffer pass of the traced modes (Path Traced; Raster
+with its traced object shadows or occlusion) but not drawn
+(render_objects.c's render_off_screen_casters) */
+boolean prism_deferred_casters_traced(
+	void)
+{
+	if (!render_gbuffer_pass)
+	{
+		return FALSE;
+	}
+	settings_read();
+
+	return prism_deferred.pathtraced ||
+		(prism_deferred.raster && (prism_deferred.raster_object_shadows || prism_deferred.raster_object_occlusion));
+}
+
+/* ... and such an object's draws: TRUE while they are drawn
+(XGPU_GBUFFER_FLAG_TRACE_ONLY and _OFF_SCREEN), FALSE after */
+void prism_deferred_off_screen(
+	boolean drawing)
+{
+	prism_deferred.off_screen_flags = drawing ? DRAW_TRACE_ONLY | DRAW_OFF_SCREEN : 0;
+	prism_deferred.draw_flags = prism_deferred.off_screen_flags;
+
+	return;
 }
 
 /* port: display.player_shadow off in PRISM's lightings (Rebaked, Path

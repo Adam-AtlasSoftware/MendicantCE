@@ -4997,13 +4997,21 @@ static void gbuffer_draw(const struct draw_input *input)
 	/* (port: the player's own body in first person, XGPU_GBUFFER_FLAG_TRACE_
 	ONLY: captured for the objects' structure as a shadow caster alone,
 	never drawn; its vertex constants (its pose) put in the ring whole, as
-	no pipeline of its put them there) */
+	no pipeline of its put them there. With XGPU_GBUFFER_FLAG_OFF_SCREEN a
+	moving object off the screen alike, traced as the window's objects are,
+	but the static scenery the bake holds) */
 	if (gbuffer.flags & XGPU_GBUFFER_FLAG_TRACE_ONLY)
 	{
+		int off_screen = (gbuffer.flags & XGPU_GBUFFER_FLAG_OFF_SCREEN) != 0;
+
 		if (gbuffer.instance && gbuffer.instance != XGPU_GBUFFER_INSTANCE_FIRST_PERSON && gbuffer.objects &&
+			!(off_screen && ((gbuffer.flags & XGPU_GBUFFER_FLAG_STATIC_SCENERY) ||
+			(gbuffer.instances && gbuffer.instance <= GBUFFER_INSTANCES &&
+			gbuffer.instances[gbuffer.instance].pass == gbuffer.pass_number &&
+			(gbuffer.instances[gbuffer.instance].flags & XGPU_SCENE_INSTANCE_IN_TLAS)))) &&
 			constants_whole(xgpu_vulkan_serial()))
 		{
-			capture_self = 1;
+			capture_self = !off_screen;
 			prepass_rt_capture(input, definition, 1, gbuffer.pass_number | 0x80000000u);
 			capture_self = 0;
 		}

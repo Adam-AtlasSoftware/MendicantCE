@@ -1002,7 +1002,9 @@ that nothing moves or destroys, `prism_bake.c`'s `scenery_static`) plus this fra
   break are traced as drawn, in their pose and level of detail. So is static scenery a mod's mesh draws (b30's boulders): the frame's
   traced scene leaves its stock triangles out (`docs/prism_bake.md`, the static scenery), and past
   `display.prism_rt_objects`' reach a replacement drawn at a level of at most 4096 triangles is still traced as drawn,
-  never by the game's model under it. A draw is passed over (counted) where its vertices are
+  never by the game's model under it. The moving objects off the screen within 60 world units of the camera are
+  captured too, drawn as shadow casters alone (`XGPU_GBUFFER_FLAG_OFF_SCREEN`, `docs/prism_bake.md`'s casters off the
+  screen). A draw is passed over (counted) where its vertices are
   not the stock layout, or it is alpha-tested with no cutout coverage; a cutout (foliage on an object) is traced by its
   share of texels drawn. Transparent draws (effects, particles, shields, glass) are not in the G-buffer pass and so not
   traced.

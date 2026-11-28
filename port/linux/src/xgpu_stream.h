@@ -608,6 +608,12 @@ the first-person view's pixels leave it out) but not drawn into the
 G-buffer, so the camera never sees it: port/linux/game/prism_deferred.c's
 prism_deferred_body) */
 #define XGPU_GBUFFER_FLAG_TRACE_ONLY 32u
+/* (GBUFFER_DRAW's alone, with XGPU_GBUFFER_FLAG_TRACE_ONLY: a moving object
+off the screen about the camera, traced as a shadow caster as the window's
+objects are (instance masks 4 and 8) but not drawn, so that its shadow falls
+in the view while it is out of it: render_objects.c's
+render_off_screen_casters) */
+#define XGPU_GBUFFER_FLAG_OFF_SCREEN 64u
 
 /* a record of no more than its header: SKIP, INVALIDATE, FLUSH,
 VISIBILITY_BEGIN, VISIBILITY_FRAME, DYNAMIC_LIGHTS_PREPARE,

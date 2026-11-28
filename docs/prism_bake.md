@@ -785,6 +785,25 @@ characters, weapons, crates and the Pelican shadow the ground, and the objects',
 themselves. CE's projected shadows on the level are then left out (they were the same shadows, softer and drawn in
 CE's own direction). With `"classic"`, or a GPU without ray queries, nothing is captured and CE's stay.
 
+**The casters off the screen.** The objects the window does not draw are in the capture too: in the traced modes'
+G-buffer pass (Path Traced; Raster with its traced object shadows or occlusion) the moving objects of the window's
+rendered clusters within 60 world units of the camera (and their radius), as `display.prism_shadows` `"cascaded"`'s
+casters are found, but not the static scenery the bake holds, the first-person camera's object or one attached to
+another, and only where its shadow can fall in the view (spheres of its radius a radius apart from it away from the
+window's sky's sun, out to 2.5 radii over the sun's height, at least 0.15, and no further than the reach, against the
+window's frustum; with no sun, none), are drawn once more after the window's objects (`render_objects.c`'s
+`render_off_screen_casters`, at most 256) with `XGPU_GBUFFER_FLAG_TRACE_ONLY` and `_OFF_SCREEN`: captured as the window's objects are (masks 4 and 8, not
+the player's body's 16), never rasterized. b30's trees (`tree_leafy_medium`, `tree_leafy_doublewide`: their
+animations make them moving scenery, which the bake leaves to the frame) shaded the ground only while their canopy was
+on the screen: looking down under one, or turning so that its canopy left the view, took its shadow off the ground
+in front of the player, and turning back put it back.
+
+**A leaf seen from behind.** An object's normal that faces away from the eye (a two-sided leaf card seen from its
+back, a vertex normal at a silhouette) is mirrored about the plane square to the eye before the pass uses it, as Path
+Traced's `surface_at` does: before, a leaf's own sun was its far side's, so a card lit where its back faced the sun
+and in shade where it did not, and its shadow ray left from the card's far side; as the leaves swayed or the eye
+moved round a tree its canopy's light flickered between the two. `tools/test_prism_foliage_shadows.py`.
+
 **The moving objects' occlusion** (`display.prism_raster_object_occlusion` `"traced"`, the default, with Ray Tracing
 on). The bake is made without the moving objects, so neither the lightmaps nor the volume hold the shade a vehicle or
 a character casts about it: under a Warthog, about a Marine's feet, in an object's own creases and on its neighbours.
@@ -997,7 +1016,8 @@ hours), its time going to the darkest texels, until its cap of 32,768 samples a 
   Tool's sun is sixteen directions spread over its disc, on the vertices, so its shadows' edges are softer and coarser
   than the bake's traced disc: a place where the bake is meant to differ.
 - The moving objects' traced sun shadows are one ray a pixel to the sun's centre: hard edged (CE's projected ones were
-  soft blobs), and an object off screen casts none, as it is not drawn in the G-buffer pass.
+  soft blobs). An object off screen casts its shadow within 60 world units of the camera (the casters off the
+  screen, above); past that, or in a cluster the window does not render, none.
 - `max`: the tail spread over a subgroup, but no path guiding or light cache yet (Adam's decision on the floor stands).
 - The indirect layer's use by M3's path tracer; BC6H for the reflection cubes. The layered bake's indirect for the
   domes', fixtures' and lamps' bounces is scaled by their mix (exact at the defaults), its direction kept as baked,
