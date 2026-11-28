@@ -101,8 +101,10 @@ edit it, not the `.inc`; `tools/vulkan_rt_shaders.py` compiles them to `xgpu_vul
   pass adds self-illumination (the Elites) takes the world's light too (its occlusion slot is its vertex light's,
   before the self-illumination is added), so it receives the traced shadows and occlusion; world AO alone still leaves
   it out. Draws whose base map is a cutout (a fifth of
-  its texels under half alpha: foliage) are traced as solid by the share of their texels drawn (mask 8, not opaque:
-  each candidate kept by three quarters of that chance, a leaf letting a quarter of the light through; a ray from
+  its texels under half alpha: foliage) are alpha tested by their base map's mask at their base map coordinates
+  where the draw has them (the stock layout's; mask 8, not opaque: a candidate kept where its texel is drawn), else
+  traced as solid by the share of their texels drawn (each candidate kept by three quarters of that chance, a leaf
+  letting a quarter of the light through); a ray from
   an object's pixel passes those within 5 wu of its start, a tree's crown, so its leaves are not darkened by their own
   canopy, which CE lit whole), with `display.prism_rt_alpha`; a part the mesh store's
   replacement mesh draws (`display.prism_models`) is traced as that mesh: its pieces' skinned vertices (the mesh
@@ -257,8 +259,8 @@ RT reflections (`display.prism_rt_reflections` is read, not traced), full motion
 the camera and, for an object's pixel, by its world-occlusion owner's motion since the last frame (its first draw's
 node 0, `motion[64]` in the pass): a turning or animating object's own parts still lag), textured materials at hits (each
 material's mean), the painted sky as a light (the sky's ambient alone), light fixtures in the rig, a world radiance
-cache (the probes about the camera stand for it), the objects' cutouts' own alpha (their share of texels drawn
-stands for it: a canopy casts a solid, soft shadow), the in-engine visibility baker for RT off, Metal (and Metal's
+cache (the probes about the camera stand for it), the alpha of an objects' cutout with no mask or coordinates (its
+share of texels drawn stands for it), the in-engine visibility baker for RT off, Metal (and Metal's
 emitter of the traced light), Deck and RDNA tuning. Models' traced light is clamped at CE's white.
 
 ## Measured: the light rig (e10f739de against combined2 c86480c53; GPU ms a frame, uncapped, 1080p, the kit's settings, the game stopped, the game's camera; b30 at tick 1350, the others at 300)

@@ -127,6 +127,13 @@ struct entry
 	uint8_t cutout;
 	uint32_t cutout_generation;
 	float coverage;
+	/* (display.prism_rt) a cutout's mask, made with its coverage
+	(xgpu_vulkan_textures.h's layout: a pyramid of its texels' share drawn,
+	a byte each); its words, and the number it was made as (none 0). No
+	more than CUTOUT_MASK_LARGEST a side: a larger first level taken a
+	texel in two (or four) */
+	uint32_t *mask;
+	uint32_t mask_words, mask_serial;
 	/* (display.prism_rt) its first level's mean colour, linear (a byte to
 	the power 2.2) and as stored (the byte over 255), as of that generation
 	(0 not looked at); 0 none */
@@ -796,6 +803,75 @@ static struct xgpu_vulkan_image *thickness_bake(struct entry *entry, const D3DCO
 	return entry->thickness;
 }
 
+/* display.prism_rt: a cutout's mask made from its first level's texels
+(xgpu_vulkan_textures_cutout_mask): its texels drawn (alpha at half or more)
+as bytes of 255, the rest 0, the largest side halved until it is no more
+than CUTOUT_MASK_LARGEST (the texel nearest each one kept), then each level
+of a pyramid the mean of the four under it, down to 1 x 1 */
+#define CUTOUT_MASK_LARGEST 512u
+#define CUTOUT_MASK_HEADER 16u
+static uint32_t cutout_mask_serial;
+
+static void cutout_mask_make(struct entry *entry, const DWORD *texels, uint32_t width, uint32_t height)
+{
+	uint32_t step = 1, w, h, x, y, words, levels = 0, bytes = 0, level, lw, lh;
+	uint32_t *mask;
+	uint8_t *data;
+
+	while (width / step > CUTOUT_MASK_LARGEST || height / step > CUTOUT_MASK_LARGEST)
+		step *= 2;
+	w = width / step;
+	h = height / step;
+	if (!w || !h)
+		return;
+	for (lw = w, lh = h; levels < CUTOUT_MASK_HEADER - 2; levels++)
+	{
+		bytes += (lw * lh + 3) & ~3u;
+		if (lw == 1 && lh == 1)
+		{
+			levels++;
+			break;
+		}
+		lw = lw > 1 ? lw / 2 : 1;
+		lh = lh > 1 ? lh / 2 : 1;
+	}
+	words = CUTOUT_MASK_HEADER + bytes / 4;
+	if (!(mask = calloc(words, sizeof(*mask))))
+		return;
+	mask[0] = w | (h << 16);
+	mask[1] = levels;
+	data = (uint8_t *)(mask + CUTOUT_MASK_HEADER);
+	for (y = 0; y < h; y++)
+		for (x = 0; x < w; x++)
+			data[y * w + x] = (texels[(size_t)(y * step) * width + x * step] >> 24) >= 0x80u ? 255 : 0;
+	mask[2] = 0;
+	for (level = 1, lw = w, lh = h; level < levels; level++)
+	{
+		const uint8_t *from = data + mask[2 + level - 1];
+		uint32_t nw = lw > 1 ? lw / 2 : 1, nh = lh > 1 ? lh / 2 : 1;
+		uint8_t *to;
+
+		mask[2 + level] = mask[2 + level - 1] + ((lw * lh + 3) & ~3u);
+		to = data + mask[2 + level];
+		for (y = 0; y < nh; y++)
+			for (x = 0; x < nw; x++)
+			{
+				uint32_t x0 = x * 2 < lw ? x * 2 : lw - 1, x1 = x * 2 + 1 < lw ? x * 2 + 1 : lw - 1;
+				uint32_t y0 = y * 2 < lh ? y * 2 : lh - 1, y1 = y * 2 + 1 < lh ? y * 2 + 1 : lh - 1;
+
+				to[y * nw + x] = (uint8_t)((from[y0 * lw + x0] + from[y0 * lw + x1] + from[y1 * lw + x0] +
+					from[y1 * lw + x1] + 2) / 4);
+			}
+		lw = nw;
+		lh = nh;
+	}
+	entry->mask = mask;
+	entry->mask_words = words;
+	if (++cutout_mask_serial == 0)
+		cutout_mask_serial = 1;
+	entry->mask_serial = cutout_mask_serial;
+}
+
 /* display.prism_rt: whether a stage's Xbox texture is a cutout (its first
 level's alpha read once a generation, as the thickness reads its texels):
 1 yes, 0 no, -1 not known (an image, a cube, too large, unreadable). (Kept
@@ -836,7 +912,29 @@ int xgpu_vulkan_textures_cutout(const struct xgpu_stream_texture_stage *stage)
 	}
 	entry->cutout = (uint64_t)clear * 5 >= (uint64_t)width * height ? 2 : 1;
 	entry->coverage = 1.0f - (float)clear / (float)(width * height);
+	free(entry->mask);
+	entry->mask = NULL;
+	entry->mask_words = entry->mask_serial = 0;
+	if (entry->cutout == 2)
+		cutout_mask_make(entry, texels, width, height);
 	return entry->cutout == 2;
+}
+
+/* display.prism_rt: a cutout's mask (its texels drawn, a pyramid: the
+traced foliage's alpha test, xgpu_vulkan_rt.c), as xgpu_vulkan_textures_cutout
+made it; NULL where there is none (not a cutout, not known, no memory) */
+const uint32_t *xgpu_vulkan_textures_cutout_mask(const struct xgpu_stream_texture_stage *stage, uint32_t *words,
+	uint32_t *serial)
+{
+	const D3DCOLOR *palette;
+	struct entry *entry;
+
+	*words = *serial = 0;
+	if (xgpu_vulkan_textures_cutout(stage) != 1 || !(entry = xbox_entry_current(stage, &palette)) || !entry->mask)
+		return NULL;
+	*words = entry->mask_words;
+	*serial = entry->mask_serial;
+	return entry->mask;
 }
 
 /* display.prism_rt: the share of a cutout's texels drawn (its first
@@ -1153,6 +1251,7 @@ void xgpu_vulkan_textures_frame_end(void)
 				*link = entry->next;
 				image_release(entry);
 				thickness_forget(entry);
+				free(entry->mask);
 				free(entry);
 			}
 			else

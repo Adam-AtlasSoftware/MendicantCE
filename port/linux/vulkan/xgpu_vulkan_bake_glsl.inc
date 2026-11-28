@@ -58,6 +58,71 @@ over 2 pi, a0 = 1 - k . n0. */
 	"Scene s;\n" \
 	"\n" \
 	"float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }\n" \
+	"/* a cutout object's base map at a candidate's point (its row's coordinates\n" \
+	"and mask, xgpu_vulkan_rt.c: a row of eight words an object, the custom index\n" \
+	"- 1; the mask a pyramid of its texels' share drawn,\n" \
+	"xgpu_vulkan_textures_cutout_mask): the share of its texels drawn over a\n" \
+	"footprint of reach world units about the point, or with reach 0 its texel\n" \
+	"alone by the alpha test (1 drawn, 0 a hole); -1 no mask (traced by its\n" \
+	"coverage). The alpha test CE's own draw makes, its holes let through: a\n" \
+	"leaf's shadow, not its card's */\n" \
+	"float mask_texel(Uints m, uint level, uint w, uint h, ivec2 at)\n" \
+	"{\n" \
+	"    uint lw = max(w >> level, 1u), lh = max(h >> level, 1u);\n" \
+	"    uint x = uint(at.x) % lw, y = uint(at.y) % lh;\n" \
+	"    uint i = m.v[2u + level] + y * lw + x;\n" \
+	"    return float((m.v[16u + (i >> 2u)] >> ((i & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);\n" \
+	"}\n" \
+	"float mask_level(Uints m, uint level, uint w, uint h, vec2 p)\n" \
+	"{\n" \
+	"    vec2 x = p * vec2(max(w >> level, 1u), max(h >> level, 1u)) - 0.5;\n" \
+	"    vec2 i = floor(x), f = x - i;\n" \
+	"    ivec2 a = ivec2(i) + 1024;\n" \
+	"    return mix(mix(mask_texel(m, level, w, h, a), mask_texel(m, level, w, h, a + ivec2(1, 0)), f.x),\n" \
+	"        mix(mask_texel(m, level, w, h, a + ivec2(0, 1)), mask_texel(m, level, w, h, a + ivec2(1, 1)), f.x), f.y);\n" \
+	"}\n" \
+	"float object_alpha(uvec2 table, uint custom, uint primitive, vec2 b, float reach)\n" \
+	"{\n" \
+	"    if (custom == 0u)\n" \
+	"        return -1.0;\n" \
+	"    Uints t = Uints(table);\n" \
+	"    uint r = (custom - 1u) * 8u;\n" \
+	"    uvec2 uva = uvec2(t.v[r + 4u], t.v[r + 5u]), ma = uvec2(t.v[r + 6u], t.v[r + 7u]);\n" \
+	"    if (uva == uvec2(0u) || ma == uvec2(0u))\n" \
+	"        return -1.0;\n" \
+	"    Uints u = Uints(uva);\n" \
+	"    uint a = primitive * 6u;\n" \
+	"    vec2 u0 = uintBitsToFloat(uvec2(u.v[a], u.v[a + 1u])), u1 = uintBitsToFloat(uvec2(u.v[a + 2u], u.v[a + 3u]));\n" \
+	"    vec2 u2 = uintBitsToFloat(uvec2(u.v[a + 4u], u.v[a + 5u]));\n" \
+	"    vec2 p = u0 * (1.0 - b.x - b.y) + u1 * b.x + u2 * b.y;\n" \
+	"    Uints m = Uints(ma);\n" \
+	"    uint size = m.v[0], w = size & 0xffffu, h = size >> 16u, levels = min(m.v[1], 14u);\n" \
+	"    if (w == 0u || h == 0u || levels == 0u || any(equal(floatBitsToUint(p) & 0x7f800000u, uvec2(0x7f800000u))))\n" \
+	"        return 1.0;\n" \
+	"    p = fract(p);\n" \
+	"    if (!(reach > 0.0))\n" \
+	"    {\n" \
+	"        uvec2 texel = min(uvec2(p * vec2(w, h)), uvec2(w - 1u, h - 1u));\n" \
+	"        return mask_texel(m, 0u, w, h, ivec2(texel)) >= 0.5 ? 1.0 : 0.0;\n" \
+	"    }\n" \
+	"    /* (the footprint in the mask's texels: reach by the card's texels a\n" \
+	"    world unit, its triangle's area in texels over its area in the world;\n" \
+	"    a level's bilinear texel pair spans twice its texel, so half of it) */\n" \
+	"    Uints sp = Uints(uvec2(t.v[r], t.v[r + 1u]));\n" \
+	"    uint c = primitive * 9u;\n" \
+	"    vec3 a0 = uintBitsToFloat(uvec3(sp.v[c], sp.v[c + 1u], sp.v[c + 2u]));\n" \
+	"    vec3 a1 = uintBitsToFloat(uvec3(sp.v[c + 3u], sp.v[c + 4u], sp.v[c + 5u]));\n" \
+	"    vec3 a2 = uintBitsToFloat(uvec3(sp.v[c + 6u], sp.v[c + 7u], sp.v[c + 8u]));\n" \
+	"    float world = length(cross(a1 - a0, a2 - a0));\n" \
+	"    vec2 e1 = (u1 - u0) * vec2(w, h), e2 = (u2 - u0) * vec2(w, h);\n" \
+	"    float texels = abs(e1.x * e2.y - e1.y * e2.x);\n" \
+	"    float per = world > 1.0e-12 ? sqrt(texels / world) : 0.0;\n" \
+	"    float lod = clamp(log2(max(0.5 * reach * per, 1.0)), 0.0, float(levels - 1u));\n" \
+	"    uint l0 = uint(lod);\n" \
+	"    float f = lod - float(l0);\n" \
+	"    float c0 = mask_level(m, l0, w, h, p);\n" \
+	"    return f > 0.0 && l0 + 1u < levels ? mix(c0, mask_level(m, l0 + 1u, w, h, p), f) : c0;\n" \
+	"}\n" \
 	"\n" \
 	"uint seed;\n" \
 	"/* (the instances the bake's structure tests see: 15 all of them; 7 the\n" \
@@ -2342,8 +2407,12 @@ static const char raster_source[] =
 	"through, each it crosses (a smooth canopy's shade, not a dither: Raster\n"
 	"has no denoiser). cull: the instances it sees (4 and 8; 16 the player's own\n"
 	"body in first person, a shadow caster never drawn, which the first-person\n"
-	"view's pixels leave out: xgpu_stream.h's XGPU_GBUFFER_FLAG_TRACE_ONLY) */\n"
-	"float objects_visibility(vec3 o, vec3 d, float t_max, uint cull)\n"
+	"view's pixels leave out: xgpu_stream.h's XGPU_GBUFFER_FLAG_TRACE_ONLY).\n"
+	"spread: the light's angular size (radians; the sun's disc, 0 a point): an\n"
+	"alpha-tested cutout lets through the share of its texels not drawn over\n"
+	"the footprint the light's size gives at the leaf's distance (object_alpha),\n"
+	"so a leaf's shadow has its penumbra from one ray, no dither */\n"
+	"float objects_visibility(vec3 o, vec3 d, float t_max, uint cull, float spread)\n"
 	"{\n"
 	"    if (job.objects == uvec2(0u) || !ray_ok(o, d, 0.02, t_max))\n"
 	"        return 1.0;\n"
@@ -2362,8 +2431,14 @@ static const char raster_source[] =
 	"        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT)\n"
 	"            continue;\n"
 	"        uint custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);\n"
-	"        float coverage = custom >= 1u ? uintBitsToFloat(Uints(job.object_table).v[(custom - 1u) * 4u + 3u]) : 1.0;\n"
-	"        through *= 1.0 - 0.75 * coverage;\n"
+	"        /* (an alpha-tested cutout's texels about the point: a hole lets the\n"
+	"        sun through, a leaf's texel blocks it, as the bake's leaves do) */\n"
+	"        float alpha = object_alpha(job.object_table, custom, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)),\n"
+	"            rayQueryGetIntersectionBarycentricsEXT(q, false), rayQueryGetIntersectionTEXT(q, false) * spread);\n"
+	"        if (alpha == 0.0)\n"
+	"            continue;\n"
+	"        float coverage = custom >= 1u ? uintBitsToFloat(Uints(job.object_table).v[(custom - 1u) * 8u + 3u]) : 1.0;\n"
+	"        through *= alpha >= 0.0 ? 1.0 - alpha : 1.0 - 0.75 * coverage;\n"
 	"        if (through < 0.02)\n"
 	"        {\n"
 	"            rayQueryConfirmIntersectionEXT(q);\n"
@@ -2517,7 +2592,7 @@ static const char raster_source[] =
 	"        float d = length(to);\n"
 	"        vec3 l = to / max(d, 1.0e-6);\n"
 	"        if (!blocked(o, l, max(d - 0.05, 0.0)))\n"
-	"            seen += objects_visibility(o, l, d - DYNAMIC_OWNER, cull);\n"
+	"            seen += objects_visibility(o, l, d - DYNAMIC_OWNER, cull, 0.0);\n"
 	"    }\n"
 	"    return seen / float(max(rays, 1));\n"
 	"}\n"
@@ -2670,7 +2745,7 @@ static const char raster_source[] =
 	"            if (best < 0)\n"
 	"                break;\n"
 	"            w_[best] = 0.0;\n"
-	"            float v = objects_visibility(o, l_[best].xyz, l_[best].w * 0.995 - 0.03, cull);\n"
+	"            float v = objects_visibility(o, l_[best].xyz, l_[best].w * 0.995 - 0.03, cull, 0.0);\n"
 	"            if (v < 1.0 && lamp_visible(o, l_[best].xyz, l_[best].w))\n"
 	"                taken += e_[best] * (1.0 - v);\n"
 	"        }\n"
@@ -2708,7 +2783,7 @@ static const char raster_source[] =
 	"            vec3 l;\n"
 	"            float d;\n"
 	"            vec3 e = fixture_light(best_i[k], p, n, l, d);\n"
-	"            float v = objects_visibility(o, l, d - DYNAMIC_OWNER, cull);\n"
+	"            float v = objects_visibility(o, l, d - DYNAMIC_OWNER, cull, 0.0);\n"
 	"            if (v < 1.0 && !blocked(o, l, max(d - 0.05, 0.0)))\n"
 	"                taken += e * (1.0 - v);\n"
 	"        }\n"
@@ -2916,7 +2991,7 @@ static const char raster_source[] =
 	"        structure) */\n"
 	"        if (s.sun.w > 0.0 && sunv > 0.0 && facing > 0.0 && view == 0u)\n"
 	"            sunv *= objects_visibility(point + facing_normal * 0.04, s.sun.xyz, sun_reach(),\n"
-	"                instance == 0xffffu ? 12u : 28u);\n"
+	"                instance == 0xffffu ? 12u : 28u, s.rig[0].w);\n"
 	"        /* (a level's pixel: the moving objects' shadows CE drew over its\n"
 	"        lightmap pass (its projected shadow maps), their share of the\n"
 	"        light the G-buffer says that pass gave, taken from the sun's and,\n"
@@ -3187,8 +3262,10 @@ static const char occlusion_source[] =
 	"        if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT)\n"
 	"            continue;\n"
 	"        uint custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);\n"
-	"        float coverage = custom >= 1u ? uintBitsToFloat(Uints(job.object_table).v[(custom - 1u) * 4u + 3u]) : 1.0;\n"
-	"        if (rnd() < 0.75 * coverage)\n"
+	"        float alpha = object_alpha(job.object_table, custom, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)),\n"
+	"            rayQueryGetIntersectionBarycentricsEXT(q, false), 0.0);\n"
+	"        float coverage = custom >= 1u ? uintBitsToFloat(Uints(job.object_table).v[(custom - 1u) * 8u + 3u]) : 1.0;\n"
+	"        if (alpha >= 0.0 ? alpha >= 0.5 : rnd() < 0.75 * coverage)\n"
 	"            rayQueryConfirmIntersectionEXT(q);\n"
 	"    }\n"
 	"    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ?\n"

@@ -1005,8 +1005,13 @@ that nothing moves or destroys, `prism_bake.c`'s `scenery_static`) plus this fra
   never by the game's model under it. The moving objects off the screen within 60 world units of the camera are
   captured too, drawn as shadow casters alone (`XGPU_GBUFFER_FLAG_OFF_SCREEN`, `docs/prism_bake.md`'s casters off the
   screen). A draw is passed over (counted) where its vertices are
-  not the stock layout, or it is alpha-tested with no cutout coverage; a cutout (foliage on an object) is traced by its
-  share of texels drawn. Transparent draws (effects, particles, shields, glass) are not in the G-buffer pass and so not
+  not the stock layout, or it is alpha-tested with no cutout coverage; a cutout (foliage on an object) is alpha tested
+  as CE draws it: its base map's mask (`xgpu_vulkan_textures_cutout_mask`: its texels at half alpha, at most 512 a
+  side, copied once into a 16 MB buffer; `docs/prism_bake.md`'s leaves' alpha test) and its corners' base map coordinates (the stock layout's, through the
+  vertex program's c[13] and c[14], written by the skinning pass after its soup), so a leaf's hole lets a ray through
+  and a leaf's texel stops it (`object_alpha`); one with no mask or coordinates is traced by its share of texels
+  drawn. Under b30's tree, the view held at 1920x1080 on an RTX 3090: 18.2 ms a frame before, 19.4 after (the light
+  pass 14.4 to 15.7: a ray now passes the cards' holes and meets more of them before it stops). Transparent draws (effects, particles, shields, glass) are not in the G-buffer pass and so not
   traced.
 - **How.** RT_FRAME carries `XGPU_RT_FLAG_OBJECTS` under "pathtraced"; the old tracer's object capture
   (`xgpu_vulkan_rt.c`: a draw's vertices, indices and node matrices where they already are on the GPU, skinned by a
@@ -1023,7 +1028,8 @@ that nothing moves or destroys, `prism_bake.c`'s `scenery_static`) plus this fra
   modes leave out the first-person view and the bake's static scenery (Path Traced by SCENE_INSTANCE's
   `IN_TLAS`, Raster by GBUFFER_DRAW's `XGPU_GBUFFER_FLAG_STATIC_SCENERY`; the capture takes either).
 - **What sees them.** `job.objects` (the top level: object instances mask 4, cutouts 8) and `job.object_table` (a
-  row an object: its soup, its base map's mean albedo, its coverage). Every visibility test of BAKE_COMMON's the
+  row of eight words an object: its soup, its base map's mean albedo, its coverage, a cutout's base map coordinates
+  and its mask). Every visibility test of BAKE_COMMON's the
   shaders make (`blocked`, `sky_blocked`, wrapped by `tools/vulkan_pt_shaders.py` so the baker's text stays as it
   is): the lamps', fixtures', dynamic lights', domes' and the sun's at the pixel and at every path vertex; the sun's
   ray (`sun_ray`) and the far sun mask (an object's shadow over it, by the sun's centre); a bounce's or a reflection's

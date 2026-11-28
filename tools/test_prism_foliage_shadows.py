@@ -8,6 +8,10 @@
   left and entered the screen.
 - Raster's light pass turns an object's normal that faces away from the eye (a two-sided leaf card seen from behind)
   as Path Traced's surface_at does: before, a leaf's sun came and went as it swayed or the eye moved round it.
+- A cutout's traced rays are alpha tested by its base map's mask at its corners' base map coordinates (the objects'
+  table of eight words a row, the skinning job of 32 words): Raster's sun ray takes the share drawn over the
+  footprint of the sun's disc at the leaf's distance (a level of the mask's pyramid), the other tests the texel.
+  Before, every cutout was traced by its share of texels drawn: translucent wedges and fans under b30's trees.
 """
 import math
 import re
@@ -196,3 +200,67 @@ def test_a_swaying_card_keeps_its_sun():
         signs.add(sum(x * y for x, y in zip(m, sun)) > 0.0)
         raw.add(sum(x * y for x, y in zip(n, sun)) > 0.0)
     assert signs == {True} and raw == {False}
+
+
+# ---------- the leaves' alpha test (docs/prism_bake.md "The leaves' alpha test")
+
+RT_C = (ROOT / "port/linux/vulkan/xgpu_vulkan_rt.c").read_text()
+RT_GLSL = (ROOT / "port/linux/vulkan/xgpu_vulkan_rt_glsl.inc").read_text()
+BAKE_INC = (ROOT / "port/linux/vulkan/xgpu_vulkan_bake_glsl.inc").read_text()
+TEXTURES = (ROOT / "port/linux/vulkan/xgpu_vulkan_textures.c").read_text()
+
+
+def test_the_objects_table_has_eight_words_a_row_everywhere():
+    # (xgpu_vulkan_rt.c writes four 64-bit words an object; every reader steps eight 32-bit words)
+    assert "table[objects * 4 + 3]" in RT_C and "table[objects * 2" not in RT_C
+    assert "RT_WINDOW_DRAWS * 32, 256)" in RT_C
+    for text in (RT_GLSL, BAKE_INC, PT):
+        assert "(custom - 1u) * 4u" not in text and "row * 4u" not in text
+        assert "(custom - 1u) * 8u" in text or "row * 8u" in text
+
+
+def test_the_skinning_job_carries_the_coordinates():
+    assert "#define RT_JOB_WORDS 32u" in RT_C
+    skin = RT_GLSL.split("static const char skin_source[] =", 1)[1].split('";\n', 1)[0]
+    assert "job * 32u" in skin and "jobs.v[j + 19u]" in skin and "unpackSnorm2x16" in skin
+    reset = RT_GLSL.split("static const char reset_source[] =", 1)[1].split('";\n', 1)[0]
+    assert "job * 32u + 18u" in reset
+
+
+def test_raster_takes_the_suns_disc_and_the_others_the_texel():
+    assert "objects_visibility(point + facing_normal * 0.04, s.sun.xyz, sun_reach()," in RASTER
+    assert "instance == 0xffffu ? 12u : 28u, s.rig[0].w);" in RASTER
+    assert RASTER.count(", cull, 0.0);") == 3
+    assert "rayQueryGetIntersectionTEXT(q, false) * spread" in RASTER
+    assert "object_alpha(job.object_table, custom" in PT and "alpha >= 0.0 ? alpha >= 0.5" in PT
+    assert RT_GLSL.count("object_alpha(pass.addresses.zw, custom, primitive, b, 0.0)") == 3
+
+
+def _pyramid(alpha, w, h):
+    # cutout_mask_make's levels: the first 255 or 0 by alpha at half, each next the rounded mean of the four under it
+    levels = [[255 if a >= 0x80 else 0 for a in alpha]]
+    lw, lh = w, h
+    while lw > 1 or lh > 1:
+        nw, nh = max(lw // 2, 1), max(lh // 2, 1)
+        prev = levels[-1]
+        nxt = []
+        for y in range(nh):
+            for x in range(nw):
+                x0, x1 = min(2 * x, lw - 1), min(2 * x + 1, lw - 1)
+                y0, y1 = min(2 * y, lh - 1), min(2 * y + 1, lh - 1)
+                nxt.append((prev[y0 * lw + x0] + prev[y0 * lw + x1] + prev[y1 * lw + x0] + prev[y1 * lw + x1] + 2) // 4)
+        levels.append(nxt)
+        lw, lh = nw, nh
+    return levels
+
+
+def test_model_of_the_masks_pyramid():
+    assert "#define CUTOUT_MASK_HEADER 16u" in TEXTURES and ">= 0x80u ? 255 : 0" in TEXTURES
+    w = h = 8
+    alpha = [0xff if (x // 2 + y // 2) % 2 == 0 else 0 for y in range(h) for x in range(w)]
+    levels = _pyramid(alpha, w, h)
+    assert len(levels) == 4
+    assert levels[1] == [255 if (x + y) % 2 == 0 else 0 for y in range(4) for x in range(4)]
+    assert levels[2] == [128] * 4 and levels[3] == [128]
+    # (the share drawn kept through the levels: a leaf's shadow keeps its weight as it softens)
+    assert abs(sum(levels[0]) / len(levels[0]) - levels[-1][0]) <= 1

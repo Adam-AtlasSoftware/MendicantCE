@@ -109,7 +109,10 @@ its own), their free ranges at most */
 #define RT_POOL_RANGES 1024u
 /* a window's jobs (draws skinned) and draws captured at most */
 #define RT_JOBS 4096u
-#define RT_JOB_WORDS 24u
+#define RT_JOB_WORDS 32u
+/* the cutouts' masks: their buffer's bytes, the masks it holds at most */
+#define RT_MASK_BYTES (16u << 20)
+#define RT_MASK_PLACES 1024u
 #define RT_WINDOW_DRAWS 4096u
 /* gi's probes at most (32 x 16 x 32) */
 #define RT_PROBES_MOST (32u * 16u * 32u)
@@ -279,6 +282,11 @@ struct rt_entry
 	(1 opaque) */
 	uint32_t albedo;
 	float coverage;
+	/* a cutout's alpha test (where its draw had its mask and base map
+	coordinates): its triangles' coordinates (six floats a triangle, each
+	corner's u and v, after its soup in its range), and
+	its mask in rt.masks (0: none, traced by its coverage) */
+	VkDeviceAddress uv_address, mask_address;
 };
 
 struct rt_pool_range
@@ -441,6 +449,19 @@ static struct
 	int32_t lamp_grid_cells[3];
 	VkAccelerationStructureKHR alpha_structure;
 	VkDeviceAddress alpha_address;
+	/* the cutouts' masks (xgpu_vulkan_textures_cutout_mask), each copied once
+	into a host-visible buffer of RT_MASK_BYTES, made at the first, by the
+	number it was made as; full, a new mask is not taken (its cutouts traced
+	by their coverage) */
+	struct rt_buffer masks;
+	VkDeviceSize masks_used;
+	int masks_failed;
+	struct
+	{
+		uint32_t serial;
+		VkDeviceSize offset;
+	} mask_places[RT_MASK_PLACES];
+	uint32_t mask_count;
 	/* port: SCENE_STATIC's levels of detail: the opaque structure's build
 	input (its triangles as the surfaces are drawn now: static_levels_record)
 	and its refit's scratch, where any triangle is of one level alone (none
@@ -2150,7 +2171,7 @@ static void entry_rows_learn(struct rt_slot *slot)
 
 /* the entry of a key, made (its range taken, its structure made, its build
 sizes found) if it has none; NULL if it cannot be */
-static struct rt_entry *entry_get(const uint64_t key[8], uint32_t triangles, uint32_t *made_index)
+static struct rt_entry *entry_get(const uint64_t key[8], uint32_t triangles, int uv, uint32_t *made_index)
 {
 	uint64_t hash = key_hash(key);
 	uint32_t index = rt.buckets[hash % RT_ENTRY_BUCKETS], look;
@@ -2214,7 +2235,8 @@ static struct rt_entry *entry_get(const uint64_t key[8], uint32_t triangles, uin
 	sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 	vkGetAccelerationStructureBuildSizesKHR(rt.device.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info,
 		&triangles, &sizes);
-	entry->structure_offset = align_up((VkDeviceSize)entry->triangles * 36, 256);
+	/* (its soup, its coordinates where it is alpha tested, its structure) */
+	entry->structure_offset = align_up((VkDeviceSize)entry->triangles * (uv ? 60 : 36), 256);
 	entry->structure_size = sizes.accelerationStructureSize;
 	entry->build_scratch = sizes.buildScratchSize;
 	entry->update_scratch = sizes.updateScratchSize;
@@ -2242,6 +2264,7 @@ static struct rt_entry *entry_get(const uint64_t key[8], uint32_t triangles, uin
 	address.accelerationStructure = entry->structure;
 	entry->structure_address = vkGetAccelerationStructureDeviceAddressKHR(rt.device.device, &address);
 	entry->soup_address = rt.chunks[entry->chunk]->buffer.address + entry->offset;
+	entry->uv_address = uv ? entry->soup_address + (VkDeviceSize)entry->triangles * 36 : 0;
 	entry->used = 1;
 	entry->job = -1;
 	entry->next = rt.buckets[hash % RT_ENTRY_BUCKETS];
@@ -2260,7 +2283,7 @@ static VkDeviceSize capture_offsets(VkDeviceSize jobs, VkDeviceSize *groups, VkD
 {
 	*groups = jobs + (VkDeviceSize)RT_JOBS * RT_JOB_WORDS * 4;
 	*table = align_up(*groups + ((VkDeviceSize)RT_OBJECT_TRIANGLES / 64 + RT_JOBS) * 8, 256);
-	*map = align_up(*table + (VkDeviceSize)RT_WINDOW_DRAWS * 16, 256);
+	*map = align_up(*table + (VkDeviceSize)RT_WINDOW_DRAWS * 32, 256);
 	return *map + (VkDeviceSize)RT_WINDOW_DRAWS * 4;
 }
 
@@ -2361,6 +2384,41 @@ static uint32_t occurrence(uint64_t hash)
 	return 0;
 }
 
+/* a cutout's mask's place on the GPU (rt.masks: copied there the first
+time its number is seen); 0 none (no room, no buffer) */
+static VkDeviceAddress mask_place(const struct xgpu_vulkan_rt_draw *draw)
+{
+	VkDeviceSize bytes = (VkDeviceSize)draw->mask_words * 4, offset;
+	uint32_t look, at;
+
+	if (!draw->mask || !draw->mask_serial || draw->mask_words < 17)
+		return 0;
+	at = (draw->mask_serial * 2654435761u) % RT_MASK_PLACES;
+	for (look = 0; look < RT_MASK_PLACES; look++, at = (at + 1) % RT_MASK_PLACES)
+	{
+		if (rt.mask_places[at].serial == draw->mask_serial)
+			return rt.masks.address + rt.mask_places[at].offset;
+		if (!rt.mask_places[at].serial)
+			break;
+	}
+	if (look == RT_MASK_PLACES || rt.mask_count >= RT_MASK_PLACES * 3 / 4 || rt.masks_failed)
+		return 0;
+	if (!rt.masks.buffer && !buffer_make(RT_MASK_BYTES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1, &rt.masks))
+	{
+		rt.masks_failed = 1;
+		return 0;
+	}
+	offset = align_up(rt.masks_used, 16);
+	if (offset + bytes > RT_MASK_BYTES)
+		return 0;
+	memcpy((uint8_t *)rt.masks.mapped + offset, draw->mask, (size_t)bytes);
+	rt.masks_used = offset + bytes;
+	rt.mask_places[at].serial = draw->mask_serial;
+	rt.mask_places[at].offset = offset;
+	rt.mask_count++;
+	return rt.masks.address + offset;
+}
+
 void xgpu_vulkan_rt_capture(const struct xgpu_vulkan_rt_draw *draw)
 {
 	struct rt_capture *capture = &rt.capture;
@@ -2368,7 +2426,8 @@ void xgpu_vulkan_rt_capture(const struct xgpu_vulkan_rt_draw *draw)
 	uint32_t triangles, index, rows;
 	VkDeviceAddress vertices, indices = 0, constants = 0;
 	struct rt_entry *entry;
-	int changed, cache = !(rt.frame.flags & XGPU_RT_FLAG_NO_CACHE);
+	VkDeviceAddress mask = 0;
+	int changed, cache = !(rt.frame.flags & XGPU_RT_FLAG_NO_CACHE), uv;
 
 	if (!capture->open || capture->full || !draw->vertex_buffer || !draw->count || !draw->stride ||
 		draw->serial != capture->serial || (!draw->index_buffer && draw->cpu_indices && draw->index_size != 2))
@@ -2427,9 +2486,13 @@ void xgpu_vulkan_rt_capture(const struct xgpu_vulkan_rt_draw *draw)
 	key[5] = ((uint64_t)(uint32_t)draw->position_offset << 40) ^ ((uint64_t)(uint32_t)draw->nodes_offset << 20) ^
 		(uint64_t)(uint32_t)draw->weight_offset ^ ((uint64_t)(draw->constants_buffer != VK_NULL_HANDLE) << 63);
 	key[6] = (uint64_t)(uint32_t)draw->index_add | ((uint64_t)draw->vertex_count << 32);
+	/* (an alpha-tested cutout's entry has room for its coordinates) */
+	uv = draw->texcoord_offset >= 0 && draw->mask && (draw->texcoord_offset & 3) == 0 && draw->coverage < 1.0f &&
+		(mask = mask_place(draw)) != 0;
+	key[5] ^= (uint64_t)uv << 62;
 	key[7] = 0;
 	key[7] = occurrence(key_hash(key));
-	entry = entry_get(key, triangles, &index);
+	entry = entry_get(key, triangles, uv, &index);
 	if (!entry)
 	{
 		rt.stale++;
@@ -2443,6 +2506,7 @@ void xgpu_vulkan_rt_capture(const struct xgpu_vulkan_rt_draw *draw)
 		memcpy(rt.owner_now[draw->owner], draw->origin, sizeof(rt.owner_now[0]));
 	}
 	entry->coverage = draw->coverage > 0.0f && draw->coverage < 1.0f ? draw->coverage : 1.0f;
+	entry->mask_address = uv ? mask : 0;
 	if (draw->has_albedo)
 	{
 		uint32_t channel, packed = 0xff000000u;
@@ -2509,7 +2573,14 @@ void xgpu_vulkan_rt_capture(const struct xgpu_vulkan_rt_draw *draw)
 		job[16] = (uint32_t)draw->index_add;
 		job[17] = draw->vertex_count;
 		job[18] = index;
-		job[19] = 0;
+		/* (a cutout's base map coordinates: where in its vertex and as
+		what, where they go (none: 0) and how they are made the base map's) */
+		job[19] = uv ? (uint32_t)draw->texcoord_offset : 0xffffffffu;
+		job[20] = uv ? (uint32_t)draw->texcoord_format : 0;
+		job[21] = (uint32_t)entry->uv_address;
+		job[22] = (uint32_t)(entry->uv_address >> 32);
+		memcpy(job + 23, draw->uv_transform, sizeof(draw->uv_transform));
+		job[29] = job[30] = job[31] = 0;
 		entry->job = (int)capture->job_count++;
 		capture->job_groups += (triangles + 63) / 64;
 		capture->job_triangles += triangles;
@@ -3011,14 +3082,17 @@ static uint32_t objects_record(VkCommandBuffer commands, struct rt_slot *slot, c
 		instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR | (entry->coverage < 1.0f ?
 			VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
 		instance->accelerationStructureReference = entry->structure_address;
-		table[objects * 2] = entry->soup_address;
+		table[objects * 4] = entry->soup_address;
 		{
 			float coverage = entry->coverage;
 			uint32_t bits;
 
 			memcpy(&bits, &coverage, sizeof(bits));
-			table[objects * 2 + 1] = entry->albedo | ((uint64_t)bits << 32);
+			table[objects * 4 + 1] = entry->albedo | ((uint64_t)bits << 32);
 		}
+		/* (a cutout's coordinates and mask, where it is alpha tested) */
+		table[objects * 4 + 2] = entry->mask_address ? entry->uv_address : 0;
+		table[objects * 4 + 3] = entry->uv_address ? entry->mask_address : 0;
 		map[objects] = capture->draws[draw];
 		objects++;
 		count++;

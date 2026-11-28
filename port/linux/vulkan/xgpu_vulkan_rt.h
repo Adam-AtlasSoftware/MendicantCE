@@ -127,12 +127,30 @@ struct xgpu_vulkan_rt_draw
 	int has_albedo;
 	/* a cutout's (foliage's) share of its texels drawn, below 1: its rays
 	take it as that share solid (traced as the others, its hits kept by that
-	chance); 1 opaque */
+	chance) where it has no mask below; 1 opaque */
 	float coverage;
+	/* a cutout's alpha test, traced: its base map's mask
+	(xgpu_vulkan_textures_cutout_mask: a header, then a pyramid of its
+	texels' share drawn, a byte a texel), its words and its number, and its vertices' base map coordinates
+	(texcoord_offset in the vertex, -1 none; texcoord_format
+	XGPU_VULKAN_RT_TEXCOORD_*) as its vertex program takes them to the base
+	map (u' = uv_transform[0] u + [1] v + [2], v' = [3] u + [4] v + [5]:
+	CE's models' c[13] and c[14]); where it has them, its rays meet only
+	its leaves' texels drawn, not a share of its triangles */
+	const uint32_t *mask;
+	uint32_t mask_words, mask_serial;
+	int texcoord_offset, texcoord_format;
+	float uv_transform[6];
 	/* port: its object's slot among the window's world-occlusion owners
 	(0 to 63; else none): the object's motion from the last frame, by which
 	the denoisers find its point there */
 	int owner;
+};
+enum
+{
+	XGPU_VULKAN_RT_TEXCOORD_NONE,
+	XGPU_VULKAN_RT_TEXCOORD_SNORM16,
+	XGPU_VULKAN_RT_TEXCOORD_FLOAT,
 };
 void xgpu_vulkan_rt_capture(const struct xgpu_vulkan_rt_draw *draw);
 /* the frame traces the cutouts (display.prism_rt_alpha) */
@@ -162,9 +180,11 @@ int xgpu_vulkan_rt_objects_end(const float eye[3]);
 /* ... and what the path tracer or Raster's resolve (its objects_blocked, the
 sun shadows) traces this frame: the objects' top level (instances mask 4, a
 cutout's 8, custom index its row + 1; the structure's own instances, masks 1
-and 2, are in it too) and its table (a row of four words an object: its
+and 2, are in it too) and its table (a row of eight words an object: its
 triangle soup's address, 3 float3 vertices a triangle; its albedo, RGBA8;
-its coverage, a float); 0 none this frame (count may be NULL) */
+its coverage, a float; an alpha-tested cutout's base map coordinates'
+address, 6 floats a triangle, and its mask's, xgpu_vulkan_textures.h's
+layout, both 0 for any other); 0 none this frame (count may be NULL) */
 int xgpu_vulkan_rt_objects(uint64_t *structure, uint64_t *table, uint32_t *count);
 
 /* display.prism_tone_curve (with display.prism_rt "pathtraced"): the 3D
