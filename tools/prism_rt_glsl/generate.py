@@ -229,7 +229,7 @@ vec3 corner(uint custom, uint primitive, uint k)
         return vec3(f.v[b], f.v[b + 1u], f.v[b + 2u]);
     }
     Uints t = Uints(pass.addresses.zw);
-    Floats f = Floats(uvec2(t.v[(custom - 1u) * 4u], t.v[(custom - 1u) * 4u + 1u]));
+    Floats f = Floats(uvec2(t.v[(custom - 1u) * 8u], t.v[(custom - 1u) * 8u + 1u]));
     uint b = (primitive * 3u + k) * 3u;
     return vec3(f.v[b], f.v[b + 1u], f.v[b + 2u]);
 }
@@ -273,15 +273,85 @@ bool ray_ok(vec3 o, vec3 d, float t_min, float t_max)
 its nearest kept so far its hit) */
 #define CANDIDATES_MOST 1024u
 
+/* a cutout object's base map at a candidate's point (its row's coordinates
+and mask, xgpu_vulkan_rt.c: a row of eight words an object, the custom index
+- 1; the mask a pyramid of its texels' share drawn,
+xgpu_vulkan_textures_cutout_mask): the share of its texels drawn over a
+footprint of reach world units about the point, or with reach 0 its texel
+alone by the alpha test (1 drawn, 0 a hole); -1 no mask (traced by its
+coverage). The alpha test CE's own draw makes, its holes let through: a
+leaf's shadow, not its card's */
+float mask_texel(Uints m, uint level, uint w, uint h, ivec2 at)
+{
+    uint lw = max(w >> level, 1u), lh = max(h >> level, 1u);
+    uint x = uint(at.x) % lw, y = uint(at.y) % lh;
+    uint i = m.v[2u + level] + y * lw + x;
+    return float((m.v[16u + (i >> 2u)] >> ((i & 3u) * 8u)) & 0xffu) * (1.0 / 255.0);
+}
+float mask_level(Uints m, uint level, uint w, uint h, vec2 p)
+{
+    vec2 x = p * vec2(max(w >> level, 1u), max(h >> level, 1u)) - 0.5;
+    vec2 i = floor(x), f = x - i;
+    ivec2 a = ivec2(i) + 1024;
+    return mix(mix(mask_texel(m, level, w, h, a), mask_texel(m, level, w, h, a + ivec2(1, 0)), f.x),
+        mix(mask_texel(m, level, w, h, a + ivec2(0, 1)), mask_texel(m, level, w, h, a + ivec2(1, 1)), f.x), f.y);
+}
+float object_alpha(uvec2 table, uint custom, uint primitive, vec2 b, float reach)
+{
+    if (custom == 0u)
+        return -1.0;
+    Uints t = Uints(table);
+    uint r = (custom - 1u) * 8u;
+    uvec2 uva = uvec2(t.v[r + 4u], t.v[r + 5u]), ma = uvec2(t.v[r + 6u], t.v[r + 7u]);
+    if (uva == uvec2(0u) || ma == uvec2(0u))
+        return -1.0;
+    Uints u = Uints(uva);
+    uint a = primitive * 6u;
+    vec2 u0 = uintBitsToFloat(uvec2(u.v[a], u.v[a + 1u])), u1 = uintBitsToFloat(uvec2(u.v[a + 2u], u.v[a + 3u]));
+    vec2 u2 = uintBitsToFloat(uvec2(u.v[a + 4u], u.v[a + 5u]));
+    vec2 p = u0 * (1.0 - b.x - b.y) + u1 * b.x + u2 * b.y;
+    Uints m = Uints(ma);
+    uint size = m.v[0], w = size & 0xffffu, h = size >> 16u, levels = min(m.v[1], 14u);
+    if (w == 0u || h == 0u || levels == 0u || any(equal(floatBitsToUint(p) & 0x7f800000u, uvec2(0x7f800000u))))
+        return 1.0;
+    p = fract(p);
+    if (!(reach > 0.0))
+    {
+        uvec2 texel = min(uvec2(p * vec2(w, h)), uvec2(w - 1u, h - 1u));
+        return mask_texel(m, 0u, w, h, ivec2(texel)) >= 0.5 ? 1.0 : 0.0;
+    }
+    /* (the footprint in the mask's texels: reach by the card's texels a
+    world unit, its triangle's area in texels over its area in the world;
+    a level's bilinear texel pair spans twice its texel, so half of it) */
+    Uints sp = Uints(uvec2(t.v[r], t.v[r + 1u]));
+    uint c = primitive * 9u;
+    vec3 a0 = uintBitsToFloat(uvec3(sp.v[c], sp.v[c + 1u], sp.v[c + 2u]));
+    vec3 a1 = uintBitsToFloat(uvec3(sp.v[c + 3u], sp.v[c + 4u], sp.v[c + 5u]));
+    vec3 a2 = uintBitsToFloat(uvec3(sp.v[c + 6u], sp.v[c + 7u], sp.v[c + 8u]));
+    float world = length(cross(a1 - a0, a2 - a0));
+    vec2 e1 = (u1 - u0) * vec2(w, h), e2 = (u2 - u0) * vec2(w, h);
+    float texels = abs(e1.x * e2.y - e1.y * e2.x);
+    float per = world > 1.0e-12 ? sqrt(texels / world) : 0.0;
+    float lod = clamp(log2(max(0.5 * reach * per, 1.0)), 0.0, float(levels - 1u));
+    uint l0 = uint(lod);
+    float f = lod - float(l0);
+    float c0 = mask_level(m, l0, w, h, p);
+    return f > 0.0 && l0 + 1u < levels ? mix(c0, mask_level(m, l0 + 1u, w, h, p), f) : c0;
+}
+
 bool alpha_kept(uint custom, uint primitive, vec2 b, float distance)
 {
     if (custom != ALPHA_CUSTOM)
     {
         if (distance < cutout_skip)
             return false;
-        /* (a leaf lets a quarter of the light through: kept by three
-        quarters of its share) */
-        float coverage = uintBitsToFloat(Uints(pass.addresses.zw).v[(custom - 1u) * 4u + 3u]);
+        /* (an alpha-tested cutout: kept where its texel is drawn; another
+        lets a quarter of the light through: kept by three quarters of its
+        share) */
+        float alpha = object_alpha(pass.addresses.zw, custom, primitive, b, 0.0);
+        if (alpha >= 0.0)
+            return alpha >= 0.5;
+        float coverage = uintBitsToFloat(Uints(pass.addresses.zw).v[(custom - 1u) * 8u + 3u]);
         return rnd() < 0.75 * coverage;
     }
     uint t = primitive + pass.counts.x;
@@ -386,7 +456,7 @@ vec3 albedo_of(uint custom, uint primitive)
             return vec3(0.35);
         return vec3(material_value(m, 0u), material_value(m, 1u), material_value(m, 2u));
     }
-    uint packed = Uints(pass.addresses.zw).v[(custom - 1u) * 4u + 2u];
+    uint packed = Uints(pass.addresses.zw).v[(custom - 1u) * 8u + 2u];
     if ((packed >> 24u) == 0u)
         return vec3(0.35);
     return clamp(unpackUnorm4x8(packed).rgb, vec3(0.03), vec3(0.85));

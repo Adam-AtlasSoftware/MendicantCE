@@ -94,7 +94,7 @@ def test_shadows_as_path_traced():
     # (the level to the light's place less 0.05, the objects to DYNAMIC_OWNER short of it, as light_seen)
     seen = GLSL.split("float dynamic_seen(", 1)[1].split("\n}\n", 1)[0]
     assert "blocked(o, l, max(d - 0.05, 0.0))" in seen
-    assert "objects_visibility(o, l, d - DYNAMIC_OWNER, cull)" in seen
+    assert "objects_visibility(o, l, d - DYNAMIC_OWNER, cull, 0.0)" in seen
     # (the player's own lights not shadowed by his body; the first person's view model is never in the structure)
     assert "distance(c, job.camera[0].xyz) < 1.0 ? (cull & ~16u) : cull" in GLSL
 
