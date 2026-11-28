@@ -65,6 +65,11 @@ traced modes' G-buffer pass (render_objects.c), and the mode of its draws
 (1 traced alone, 2 its legs drawn alone, 0 neither) */
 boolean prism_deferred_body_traced(long object_index);
 void prism_deferred_body(int mode);
+/* the moving objects off the screen, traced as shadow casters in the traced
+modes' G-buffer pass (render_objects.c): whether they are, and their draws
+begun (TRUE) and ended */
+boolean prism_deferred_casters_traced(void);
+void prism_deferred_off_screen(boolean drawing);
 /* port: display.player_shadow off under display.lighting "raster" or
 "pathtraced": no shadow of the player's own body at all (its legs drawn and
 not traced, no CE or cascaded shadow of it) */

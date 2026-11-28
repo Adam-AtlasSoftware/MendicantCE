@@ -779,11 +779,54 @@ marks its draws, `XGPU_GBUFFER_FLAG_STATIC_SCENERY`, by the bake's own rule, `pr
 pose went from 703 draws to 175) and at the pass's end runs the path tracer's own `objects_record` and
 `scene_build`, nothing traced there. The raster job then has the top level's address and the objects' table
 (`xgpu_vulkan_rt_objects`), and `objects_visibility` traces one ray a pixel to the sun against the objects (masks 4 and 8: an
-opaque one's hit blocks it, each cutout crossed lets 1 - 0.75 x its share of texels drawn through, a smooth shade
-where the path tracer's stochastic hit, undenoised, was a dither) from every lit pixel the sun faces: the level's, so the vehicles,
+opaque one's hit blocks it; a cutout is alpha tested, its holes letting the sun through and its leaves' texels blocking
+it, so a tree's shadow is its leaves' and not its cards'; a cutout with no mask or coordinates still lets 1 - 0.75 x
+its share of texels drawn through, a smooth shade where the path tracer's stochastic hit, undenoised, was a dither)
+from every lit pixel the sun faces: the level's, so the vehicles,
 characters, weapons, crates and the Pelican shadow the ground, and the objects', so they shadow each other and
 themselves. CE's projected shadows on the level are then left out (they were the same shadows, softer and drawn in
 CE's own direction). With `"classic"`, or a GPU without ray queries, nothing is captured and CE's stay.
+
+**The leaves' alpha test.** Before it every cutout was traced by its share of texels drawn, and b30's trees, whose
+leaf cards are large fans of triangles about a third drawn, cast soft translucent wedges and fans on the ground under
+them in Enhanced (37.7% of the frame at the tree's foot in half shade, 5.7% in full) and smooth wedges in Path
+Traced. A cutout's draw now carries its base map's mask (`xgpu_vulkan_textures_cutout_mask`: the first level's texels
+at half alpha or more as 255, the rest 0, at most 512 a side, and a pyramid of their means to 1 x 1, made once a
+texture generation and copied once into a 16 MB buffer, `rt.masks`) and its corners' base map coordinates (the stock
+layout's two 16-bit fractions 24 bytes past the position, through the model vertex program's base map rows c[13] and
+c[14]: the model's base map scale and the shader's map scale and animation), written beside its soup by the skinning
+pass. The objects' table has a row of eight words an object (its soup, albedo, coverage; the coordinates' and mask's
+addresses, 0 for any other). `object_alpha` (BAKE_COMMON, and `xgpu_vulkan_rt_glsl.inc`'s passes) reads the mask at
+a candidate's point: Path Traced, the occlusion and the old `display.prism_rt` modes keep a candidate where its texel
+is drawn (Path Traced's sun ray takes the disc, and its denoiser the rest); Raster's sun ray takes the share drawn
+over the footprint the sun's disc (the rig's, 0.0093 rad on b30) gives at the leaf's distance, a pyramid level and
+its next by the card's texels a world unit, bilinear: one ray a pixel, no dither, a leaf's shadow sharp near its
+leaf and soft far from it as the bake's are. b30 under the tree: 38% of the frame in full shade, 9.4% in half; the
+held view's frame-to-frame change of the shadow 0.0007 (0.0003 before; the hard-edged alpha test alone 0.0022). The
+view under the tree held, 1920x1080 (HALO_RASTER_TIMING): the light pass 4.76 ms before, 5.00 after on an RTX 3090
+(Atlas), 4.17 and 4.42 on the RTX 3070 Ti; the objects' occlusion 2.64 to 2.56 ms. Tried and left: the alpha test
+alone, 3.75 ms on the 3070 Ti, hard texel edges that crawl as the tree sways (the shadow's frame-to-frame change
+0.0022); eight more rays over the disc where a ray met a leaf, 5.5 ms and dithered. A card's own edge is not blurred
+(its texels stop there): a far leaf's shadow can show a short straight side.
+
+**The casters off the screen.** The objects the window does not draw are in the capture too: in the traced modes'
+G-buffer pass (Path Traced; Raster with its traced object shadows or occlusion) the moving objects of the window's
+rendered clusters within 60 world units of the camera (and their radius), as `display.prism_shadows` `"cascaded"`'s
+casters are found, but not the static scenery the bake holds, the first-person camera's object or one attached to
+another, and only where its shadow can fall in the view (spheres of its radius a radius apart from it away from the
+window's sky's sun, out to 2.5 radii over the sun's height, at least 0.15, and no further than the reach, against the
+window's frustum; with no sun, none), are drawn once more after the window's objects (`render_objects.c`'s
+`render_off_screen_casters`, at most 256) with `XGPU_GBUFFER_FLAG_TRACE_ONLY` and `_OFF_SCREEN`: captured as the window's objects are (masks 4 and 8, not
+the player's body's 16), never rasterized. b30's trees (`tree_leafy_medium`, `tree_leafy_doublewide`: their
+animations make them moving scenery, which the bake leaves to the frame) shaded the ground only while their canopy was
+on the screen: looking down under one, or turning so that its canopy left the view, took its shadow off the ground
+in front of the player, and turning back put it back.
+
+**A leaf seen from behind.** An object's normal that faces away from the eye (a two-sided leaf card seen from its
+back, a vertex normal at a silhouette) is mirrored about the plane square to the eye before the pass uses it, as Path
+Traced's `surface_at` does: before, a leaf's own sun was its far side's, so a card lit where its back faced the sun
+and in shade where it did not, and its shadow ray left from the card's far side; as the leaves swayed or the eye
+moved round a tree its canopy's light flickered between the two. `tools/test_prism_foliage_shadows.py`.
 
 **The moving objects' occlusion** (`display.prism_raster_object_occlusion` `"traced"`, the default, with Ray Tracing
 on). The bake is made without the moving objects, so neither the lightmaps nor the volume hold the shade a vehicle or
@@ -1001,7 +1044,8 @@ hours), its time going to the darkest texels, until its cap of 32,768 samples a 
   Tool's sun is sixteen directions spread over its disc, on the vertices, so its shadows' edges are softer and coarser
   than the bake's traced disc: a place where the bake is meant to differ.
 - The moving objects' traced sun shadows are one ray a pixel to the sun's centre: hard edged (CE's projected ones were
-  soft blobs), and an object off screen casts none, as it is not drawn in the G-buffer pass.
+  soft blobs). An object off screen casts its shadow within 60 world units of the camera (the casters off the
+  screen, above); past that, or in a cluster the window does not render, none.
 - `max`: the tail spread over a subgroup, but no path guiding or light cache yet (Adam's decision on the floor stands).
 - The indirect layer's use by M3's path tracer; BC6H for the reflection cubes. The layered bake's indirect for the
   domes', fixtures' and lamps' bounces is scaled by their mix (exact at the defaults), its direction kept as baked,

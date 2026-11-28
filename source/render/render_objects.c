@@ -217,6 +217,14 @@ static void find_rendered_objects(
 	void);
 static void find_shadow_casters(
 	void);
+static void render_off_screen_casters(
+	struct object_render_data *data);
+/* port: port/linux/game/prism_deferred.c, port/linux/game/prism_bake.c */
+boolean prism_deferred_casters_traced(void);
+void prism_deferred_off_screen(boolean drawing);
+boolean prism_bake_object_static(long object_index);
+/* port: render_sky.c */
+boolean render_sky_sun(short sky_index, real_vector3d *direction, real_rgb_color *color, real *power);
 static real object_get_level_of_detail_pixels(
 	long object_index);
 static void render_object_list(
@@ -439,6 +447,14 @@ void render_objects(
 		first_person_pass = !first_person_pass;
 	}
 	while (first_person_pass);
+	/* port: the traced modes' G-buffer pass (Path Traced; Raster with its
+	traced object shadows or occlusion): the moving objects off the screen
+	about the camera, captured as shadow casters but not drawn, so that a
+	tree behind or above the camera still shades the ground in the view */
+	if (render_gbuffer_pass && prism_deferred_casters_traced())
+	{
+		render_off_screen_casters(&data);
+	}
 	/* port: display.ambient_occlusion "world": no object drawn now (the
 	structure next: port/linux/game/world_ao.c) */
 	world_ao_object_begin(NONE);
@@ -694,6 +710,134 @@ static void find_shadow_casters(
 		}
 	}
 	render_object_globals.rendered_object_count = count;
+
+	return;
+}
+
+/* port: the traced modes' casters off the screen (render_objects): the
+objects of the window's rendered clusters within the sun's shadows' reach of
+the camera (display.prism_shadows "cascaded"'s casters') that the window
+does not draw, but the static scenery the bake holds, the first-person
+camera's object (its body is traced by prism_deferred_body) and those
+attached to another; each drawn with prism_deferred_off_screen's flags, so
+that its draws are captured for the objects' structure (instance masks 4
+and 8, as the window's) and never rasterized. Before, the objects' structure
+had only the objects drawn: a tree's shadow on the ground in the view came
+and went as its canopy left and entered the screen (b30's
+tree_leafy_medium, an animated scenery the bake leaves to the frame) */
+#define PRISM_OFF_SCREEN_CASTERS_MOST 256
+/* (an object's shadow's length, at most, in its radii over the sun's
+height: a tree's canopy over the ground it shades; and the sun's least
+height taken, so that a low sun's long shadows stay within the reach) */
+#define PRISM_OFF_SCREEN_SHADOW_RADII 2.5f
+#define PRISM_OFF_SCREEN_SUN_LEAST 0.15f
+
+/* whether an object off the screen can shade what the window sees: the
+spheres along its shadow (from its own, away from the sun, a radius apart)
+against the window's frustum */
+static boolean off_screen_shadow_seen(
+	real_point3d const *center,
+	real radius,
+	real_vector3d const *sun)
+{
+	real length, step, along;
+
+	length = PRISM_OFF_SCREEN_SHADOW_RADII * radius / MAX(sun->k, PRISM_OFF_SCREEN_SUN_LEAST);
+	length = MIN(length, PRISM_SHADOW_CASTERS_REACH);
+	step = MAX(radius, 0.5f);
+	for (along = 0.f; ; along += step)
+	{
+		real_point3d point;
+
+		along = MIN(along, length);
+		point.x = center->x - sun->i * along;
+		point.y = center->y - sun->j * along;
+		point.z = center->z - sun->k * along;
+		if (render_frustum_sphere_visible(&render.frustum, &point, radius))
+		{
+			return TRUE;
+		}
+		if (along >= length)
+		{
+			return FALSE;
+		}
+	}
+}
+
+static void render_off_screen_casters(
+	struct object_render_data *data)
+{
+	static unsigned char seen[PRISM_SHADOW_CASTERS_SEEN / 8];
+	short index, count = 0, list;
+	short sky_index = render.visible_sky_model ? render.visible_sky_index : NONE;
+	long rendered_cluster_index;
+	real_vector3d sun;
+	real_rgb_color color;
+	real power;
+
+	/* (the window's sky's sun, toward it: with none, no casters off the
+	screen; the objects' occlusion and the lights' shadows reach a few world
+	units, and an object's on the screen's edge are drawn with it) */
+	if (sky_index == NONE || !render_sky_sun(sky_index, &sun, &color, &power) || !(power > 0.f) || !(sun.k > 0.f))
+	{
+		return;
+	}
+
+	csmemset(seen, 0, sizeof(seen));
+	for (index = 0; index < render_object_globals.rendered_object_count; index++)
+	{
+		long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(render_object_globals.rendered_object_indices[index]);
+
+		if (absolute < PRISM_SHADOW_CASTERS_SEEN)
+		{
+			seen[absolute >> 3] |= (unsigned char)(1 << (absolute & 7));
+		}
+	}
+	data->shadow = FALSE;
+	data->port_flags = RENDER_DATA_ONE_OBJECT;
+	for (list = 0; list < 2; list++)
+	{
+		for (rendered_cluster_index = 0; (short)rendered_cluster_index < render.rendered_cluster_count;
+			rendered_cluster_index++)
+		{
+			struct rendered_cluster *rendered_cluster = rendered_cluster_get(rendered_cluster_index);
+			long iterator, object_index;
+
+			for (object_index = list ? cluster_get_first_noncollideable_object(&iterator, rendered_cluster->cluster_index) :
+					cluster_get_first_collideable_object(&iterator, rendered_cluster->cluster_index);
+				object_index != NONE && count < PRISM_OFF_SCREEN_CASTERS_MOST;
+				object_index = list ? cluster_get_next_noncollideable_object(&iterator) :
+					cluster_get_next_collideable_object(&iterator))
+			{
+				long absolute = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+				struct object_datum *object;
+				real_point3d center;
+				real radius, reach;
+
+				if (absolute >= PRISM_SHADOW_CASTERS_SEEN || (seen[absolute >> 3] & (1 << (absolute & 7))))
+				{
+					continue;
+				}
+				seen[absolute >> 3] |= (unsigned char)(1 << (absolute & 7));
+				object = object_get(object_index);
+				object_get_render_bounding_sphere(object_index, &center, &radius);
+				reach = PRISM_SHADOW_CASTERS_REACH + radius;
+				if (distance_squared3d(&center, &render.camera.position) > reach * reach ||
+					object->object.parent_object_index != NONE || object_is_first_person_camera(object_index) ||
+					menu_spartan_object(object_index) || !off_screen_shadow_seen(&center, radius, &sun) ||
+					prism_bake_object_static(object_index))
+				{
+					continue;
+				}
+				count++;
+				data->object_index = object_index;
+				prism_deferred_off_screen(TRUE);
+				render_object(data);
+				prism_deferred_off_screen(FALSE);
+			}
+		}
+	}
+	data->port_flags = 0;
 
 	return;
 }

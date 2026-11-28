@@ -612,10 +612,11 @@ vec3 dynamic_specular(Surface g, vec3 l, float d, uint i)
 /* ---------- the moving objects (port: the G-buffer pass's object draws of
 this frame, every one but the first-person view's, skinned as drawn and
 built by xgpu_vulkan_rt.c's entries: job.objects their top level, instances
-mask 4, a cutout's 8 (taken by its share of texels drawn); job.object_table
-a row of four words an object, its custom index - 1: its triangle soup's
-address (3 vec3 a triangle), its albedo (RGBA8, its base map's mean), its
-coverage). Every visibility test of BAKE_COMMON's the path tracer makes
+mask 4, a cutout's 8 (alpha tested by its base map's mask, object_alpha;
+one with none taken by its share of texels drawn); job.object_table a row
+of eight words an object, its custom index - 1: its triangle soup's address
+(3 vec3 a triangle), its albedo (RGBA8, its base map's mean), its coverage,
+a cutout's base map coordinates' address and its mask's). Every visibility test of BAKE_COMMON's the path tracer makes
 (blocked, sky_blocked: tools/vulkan_pt_shaders.py wraps them) takes them;
 the sun's ray, a bounce's hit and the reference's paths below too. */
 const uint OBJECT_HIT = 0xfffffffeu;
@@ -623,7 +624,16 @@ float sun_ray(vec3 o, out float blocker);
 const float OBJECT_NEAR = 0.01;
 float object_coverage(uint custom)
 {
-    return custom >= 1u ? uintBitsToFloat(Uints(job.object_table).v[(custom - 1u) * 4u + 3u]) : 1.0;
+    return custom >= 1u ? uintBitsToFloat(Uints(job.object_table).v[(custom - 1u) * 8u + 3u]) : 1.0;
+}
+/* a candidate kept: an alpha-tested cutout's where its texel is drawn
+(BAKE_COMMON's object_alpha: its texel, the sun ray taking the disc), another cutout by the chance of its share */
+bool object_kept(rayQueryEXT q)
+{
+    uint custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
+    float alpha = object_alpha(job.object_table, custom, uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)),
+        rayQueryGetIntersectionBarycentricsEXT(q, false), 0.0);
+    return alpha >= 0.0 ? alpha >= 0.5 : rnd() < object_coverage(custom);
 }
 bool objects_blocked(vec3 o, vec3 d, float t_max)
 {
@@ -641,7 +651,7 @@ bool objects_blocked(vec3 o, vec3 d, float t_max)
             break;
         }
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            rnd() < object_coverage(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)))
+            object_kept(q))
             rayQueryConfirmIntersectionEXT(q);
     }
     return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
@@ -665,7 +675,7 @@ float objects_hit(vec3 o, vec3 d, float t_max, out vec3 nh, out vec3 albedo)
             break;
         }
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            rnd() < object_coverage(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)))
+            object_kept(q))
             rayQueryConfirmIntersectionEXT(q);
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
@@ -673,7 +683,7 @@ float objects_hit(vec3 o, vec3 d, float t_max, out vec3 nh, out vec3 albedo)
     uint row = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)) - 1u;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     Uints table = Uints(job.object_table);
-    Floats soup = Floats(uvec2(table.v[row * 4u], table.v[row * 4u + 1u]));
+    Floats soup = Floats(uvec2(table.v[row * 8u], table.v[row * 8u + 1u]));
     uint at = primitive * 9u;
     vec3 a0 = vec3(soup.v[at], soup.v[at + 1u], soup.v[at + 2u]);
     vec3 a1 = vec3(soup.v[at + 3u], soup.v[at + 4u], soup.v[at + 5u]);
@@ -682,7 +692,7 @@ float objects_hit(vec3 o, vec3 d, float t_max, out vec3 nh, out vec3 albedo)
     nh = dot(ne, ne) > 1.0e-20 ? normalize(ne) : -d;
     if (dot(nh, d) > 0.0)
         nh = -nh;
-    uint packed = table.v[row * 4u + 2u];
+    uint packed = table.v[row * 8u + 2u];
     /* (no mean known: 0.45, as the old tracer's grey) */
     albedo = (packed >> 24) != 0u ? unpackUnorm4x8(packed).rgb : vec3(0.45);
     return rayQueryGetIntersectionTEXT(q, true);

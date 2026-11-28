@@ -41,6 +41,15 @@ traced hits' albedo: 1, or 0 where it cannot be read */
 int xgpu_vulkan_textures_mean(const struct xgpu_stream_texture_stage *stage, float mean[3], int stored);
 /* ... and the share of a cutout's texels drawn (1 where not known) */
 float xgpu_vulkan_textures_coverage(const struct xgpu_stream_texture_stage *stage);
+/* ... and its mask: 16 words of header (its size, width | height << 16; its
+levels; each level's byte offset from the header's end), then its levels,
+each a byte a texel, rows from the top, from the first 4-aligned: the first
+level 255 where a texel is drawn (alpha at half or more) and 0 where not, no
+more than 512 a side, each next the mean of the four under it, to 1 x 1. Its
+words, and a number that names this mask (a new one each time it is made);
+NULL where it is not a cutout or not known */
+const uint32_t *xgpu_vulkan_textures_cutout_mask(const struct xgpu_stream_texture_stage *stage, uint32_t *words,
+	uint32_t *serial);
 
 /* A texture whose header is named by the VR stream (the visor's plasma
 noise), checked and decoded through the same cache as a draw's stage. */

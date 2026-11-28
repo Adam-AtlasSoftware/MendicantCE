@@ -4777,6 +4777,7 @@ then, drawn opaque) */
 	draw.has_albedo = xgpu_vulkan_textures_mean(&stream.stages[0].stage, draw.albedo, xgpu_vulkan_rt_albedo_stored());
 	draw.coverage = coverage;
 	draw.owner = (int)floorf(stream.uniforms.world_ao[0] + 0.5f);
+	draw.texcoord_offset = -1;
 	/* (a part a replacement mesh draws, display.prism_models: its pieces as
 	the mesh store skinned them, in the world; a part its carrier stands
 	for, nothing; port: with the resolver, display.prism_rt_objects
@@ -4891,6 +4892,46 @@ then, drawn opaque) */
 			draw.nodes_offset = attribute->offset;
 		else if (attribute->offset == position->offset + 30u && attribute->offset + 2u <= draw.stride)
 			draw.weight_offset = attribute->offset;
+		/* (a cutout's base map coordinates, the stock layout's: two signed
+		16-bit fractions 24 past the position, or two floats) */
+		else if (coverage < 1.0f && attribute->offset == position->offset + 24u && !(attribute->offset & 3u) &&
+			(attribute->format == VK_FORMAT_R16G16_SNORM || (attribute->format == VK_FORMAT_R32G32_SFLOAT &&
+			attribute->offset + 8u <= draw.stride)))
+		{
+			draw.texcoord_offset = attribute->offset;
+			draw.texcoord_format = attribute->format == VK_FORMAT_R16G16_SNORM ? XGPU_VULKAN_RT_TEXCOORD_SNORM16 :
+				XGPU_VULKAN_RT_TEXCOORD_FLOAT;
+		}
+	}
+	/* (a cutout's alpha test traced: its base map's mask, and the base map's
+	coordinates as CE's model vertex programs make them, c[13] and c[14]
+	(the model's base map scale, a shader's map scale and its texture
+	animation: rasterizer_xbox_models.c) */
+	if (draw.texcoord_offset >= 0)
+	{
+		draw.mask = xgpu_vulkan_textures_cutout_mask(&stream.stages[0].stage, &draw.mask_words, &draw.mask_serial);
+		draw.uv_transform[0] = stream.constants[13][0];
+		draw.uv_transform[1] = stream.constants[13][1];
+		draw.uv_transform[2] = stream.constants[13][3];
+		draw.uv_transform[3] = stream.constants[14][0];
+		draw.uv_transform[4] = stream.constants[14][1];
+		draw.uv_transform[5] = stream.constants[14][3];
+		if (!draw.mask)
+			draw.texcoord_offset = -1;
+		else if (getenv("HALO_PRISM_RT_DEBUG"))
+		{
+			static int told;
+
+			if (told < 8)
+			{
+				told++;
+				host_logf(HOST_LOG_INFO, "prism rt: a cutout's alpha test: mask %ux%u (%u words), coordinates at %d "
+					"(format %d), u' = %.3f u + %.3f v + %.3f, v' = %.3f u + %.3f v + %.3f", draw.mask[0] & 0xffffu,
+					draw.mask[0] >> 16, draw.mask_words, draw.texcoord_offset, draw.texcoord_format,
+					(double)draw.uv_transform[0], (double)draw.uv_transform[1], (double)draw.uv_transform[2],
+					(double)draw.uv_transform[3], (double)draw.uv_transform[4], (double)draw.uv_transform[5]);
+			}
+		}
 	}
 	if (input->index_segment)
 	{
@@ -4997,13 +5038,21 @@ static void gbuffer_draw(const struct draw_input *input)
 	/* (port: the player's own body in first person, XGPU_GBUFFER_FLAG_TRACE_
 	ONLY: captured for the objects' structure as a shadow caster alone,
 	never drawn; its vertex constants (its pose) put in the ring whole, as
-	no pipeline of its put them there) */
+	no pipeline of its put them there. With XGPU_GBUFFER_FLAG_OFF_SCREEN a
+	moving object off the screen alike, traced as the window's objects are,
+	but the static scenery the bake holds) */
 	if (gbuffer.flags & XGPU_GBUFFER_FLAG_TRACE_ONLY)
 	{
+		int off_screen = (gbuffer.flags & XGPU_GBUFFER_FLAG_OFF_SCREEN) != 0;
+
 		if (gbuffer.instance && gbuffer.instance != XGPU_GBUFFER_INSTANCE_FIRST_PERSON && gbuffer.objects &&
+			!(off_screen && ((gbuffer.flags & XGPU_GBUFFER_FLAG_STATIC_SCENERY) ||
+			(gbuffer.instances && gbuffer.instance <= GBUFFER_INSTANCES &&
+			gbuffer.instances[gbuffer.instance].pass == gbuffer.pass_number &&
+			(gbuffer.instances[gbuffer.instance].flags & XGPU_SCENE_INSTANCE_IN_TLAS)))) &&
 			constants_whole(xgpu_vulkan_serial()))
 		{
-			capture_self = 1;
+			capture_self = !off_screen;
 			prepass_rt_capture(input, definition, 1, gbuffer.pass_number | 0x80000000u);
 			capture_self = 0;
 		}
