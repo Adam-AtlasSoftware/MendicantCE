@@ -47,6 +47,7 @@ Conventions carried over from the Xbox:
 #include "halo_linux_source_fixups.h"
 #include "halo_port_capacity.h"
 #include "panini_projection.h"
+#include "../game/mod_models_layout.h"
 #include "rt_shadows.h"
 #include "contact_shadows.h"
 #include "world_ao.h"
@@ -8764,6 +8765,8 @@ every write; after a few such rewrites a page counts as volatile for a
 while, and draws that use it stream their data as before. */
 
 #define MIRROR_SEGMENT_SIZE XGPU_MIRROR_SEGMENT_SIZE
+/* the segments a mod model's parts are laid out within (game/mod_models_layout.h) are these */
+typedef char mod_models_segment_is_the_mirrors[MOD_MODELS_SEGMENT_BYTES == MIRROR_SEGMENT_SIZE ? 1 : -1];
 #define MIRROR_SEGMENT_COUNT (PLATFORM_CONTIGUOUS_SIZE / MIRROR_SEGMENT_SIZE)
 /* The mirror's page is the write tracking's (memory_watch_page_size): the
 host's page, 4 KB, or 16 KB on Apple's hardware (the Mac's and the

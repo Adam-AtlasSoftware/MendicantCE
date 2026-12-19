@@ -60,6 +60,7 @@ a frame may still draw from it.
 #include "rasterizer/rasterizer_model_types.h"
 #include "tag_files/tag_groups.h"
 #include "mods.h"
+#include "mod_models_layout.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -1196,20 +1197,32 @@ void d3d8_geometry_unnamed(const void *base);
 /* geometry the renderer draws from: in the Xbox's contiguous memory, as a
 map's is (custom_edition_geometry.c's geometry_allocate), while the mods'
 models take no more of it than MAXIMUM_CONTIGUOUS_GEOMETRY_BYTES; else the
-heap */
+heap. The geometry's start is aligned (alignment, from mod_models_layout) to
+the power of two it fits, in the window: platform_contiguous_alloc aligns
+from the window's base, which is a segment's. The heap's geometry is not
+aligned (it is not mirrored there), but has the layout's padding too: the
+bytes left unused at a segment's end where a part was moved to the next
+(less than that part's size each) */
 static void *geometry_allocate(
 	unsigned long size,
+	unsigned long alignment,
 	boolean *contiguous)
 {
 	void *geometry = NULL;
 
 	if (size <= MAXIMUM_CONTIGUOUS_GEOMETRY_BYTES - mod_models_globals.contiguous_bytes)
-		geometry = XPhysicalAlloc(size, (unsigned long)-1, 0, PAGE_READWRITE);
+		geometry = XPhysicalAlloc(size, (unsigned long)-1, alignment, PAGE_READWRITE);
 	*contiguous = geometry != NULL;
 	if (geometry)
 		mod_models_globals.contiguous_bytes += size;
 	else
+	{
+		/* (its parts are then copied into the stream at every draw, as the renderer draws only from the
+		window's memory it mirrors) */
+		error(_error_silent, "mods: a model's geometry of %lu bytes (aligned to %lu) is in the heap, not the "
+			"contiguous memory: its parts are streamed into each draw", size, alignment);
 		geometry = system_malloc(size);
+	}
 
 	return geometry;
 }
@@ -1456,23 +1469,39 @@ static boolean geometries_make(
 	struct model_vertex_uncompressed *scratch;
 	struct model_vertex_compressed *vertices;
 	word *strips;
+	struct mod_models_layout_part *layout_parts;
+	unsigned long *vertex_offsets;
+	unsigned long *strip_offsets;
+	unsigned long alignment;
 	long vertex_total = 0;
 	long geometry_index;
 	long part_index;
 	long first = 0;
 
 	*reason = "out of memory";
+	/* (where each part's vertices and strip go: none spans two of the
+	renderer's mirror's segments, mod_models_layout) */
+	layout_parts = malloc((size_t)file->part_count * (sizeof(*layout_parts) + 2 * sizeof(unsigned long)) + 1);
+	if (!layout_parts)
+	{
+		return FALSE;
+	}
+	vertex_offsets = (unsigned long *)(layout_parts + file->part_count);
+	strip_offsets = vertex_offsets + file->part_count;
 	for (part_index = 0; part_index < file->part_count; part_index++)
 	{
 		vertex_total += file->parts[part_index].vertex_count;
-		geometry_bytes += (unsigned long)file->parts[part_index].vertex_count * (unsigned long)vertex_size +
-			(unsigned long)file->parts[part_index].strip_index_count * sizeof(word);
+		layout_parts[part_index].vertex_bytes = (unsigned long)file->parts[part_index].vertex_count *
+			(unsigned long)vertex_size;
+		layout_parts[part_index].strip_bytes = (unsigned long)file->parts[part_index].strip_index_count * sizeof(word);
 	}
+	geometry_bytes = mod_models_layout(layout_parts, file->part_count, vertex_offsets, strip_offsets, &alignment);
 	/* (every part's vertices, as this build keeps them uncompressed, at once:
 	their normals may be blended across parts. parts_check read them) */
 	uncompressed = malloc((size_t)vertex_total * sizeof(*uncompressed) + 1);
 	if (!uncompressed)
 	{
+		free(layout_parts);
 		return FALSE;
 	}
 	for (part_index = 0, scratch = uncompressed; part_index < file->part_count; part_index++)
@@ -1483,13 +1512,14 @@ static boolean geometries_make(
 	if (TEST_FLAG(file->model_flags, MODEL_BLEND_SHARED_NORMALS_BIT) && !shared_normals_blend(uncompressed, vertex_total))
 	{
 		free(uncompressed);
+		free(layout_parts);
 		return FALSE;
 	}
 	made->geometries = malloc((size_t)file->geometry_count * sizeof(*made->geometries) + 1);
 	made->parts = malloc((size_t)file->part_count * sizeof(*made->parts) + 1);
 	made->palettes = palettes ? malloc((size_t)file->part_count * sizeof(*made->palettes) + 1) : NULL;
 	made->geometry_size = geometry_bytes + 1;
-	made->geometry = geometry_allocate(made->geometry_size, &made->geometry_contiguous);
+	made->geometry = geometry_allocate(made->geometry_size, alignment, &made->geometry_contiguous);
 	/* (a record names its streams by it, wherever it is: the mod's file's, #1169) */
 	if (made->geometry && made->path)
 	{
@@ -1501,13 +1531,12 @@ static boolean geometries_make(
 	if (!made->geometries || !made->parts || (palettes && !made->palettes) || !made->geometry)
 	{
 		free(uncompressed);
+		free(layout_parts);
 		return FALSE;
 	}
 	csmemset(made->parts, 0, (size_t)file->part_count * sizeof(*made->parts));
 	made->kept_bytes += geometry_bytes + (unsigned long)file->geometry_count * sizeof(*made->geometries) +
 		(unsigned long)file->part_count * (sizeof(*made->parts) + (palettes ? sizeof(*made->palettes) : 0));
-	vertices = (struct model_vertex_compressed *)made->geometry;
-	strips = (word *)(vertices + vertex_total);
 	scratch = uncompressed;
 
 	for (geometry_index = 0; geometry_index < file->geometry_count; geometry_index++)
@@ -1525,6 +1554,8 @@ static boolean geometries_make(
 			byte const *element = file->bytes + source->offset;
 			long strip_index;
 
+			vertices = (struct model_vertex_compressed *)(made->geometry + vertex_offsets[first + part_index]);
+			strips = (word *)(made->geometry + strip_offsets[first + part_index]);
 			part->flags = mods_read_be32(element) & ~FLAG(PART_LOCAL_NODES_BIT);
 			part->shader_index = mods_read_short(element + PART_SHADER_OFFSET);
 			part->previous_part_index = part_link(element, PART_PREVIOUS_OFFSET) == NULL_LINK ? NONE :
@@ -1541,6 +1572,7 @@ static boolean geometries_make(
 				{
 					*reason = "a part of this model of many nodes has vertices that name more nodes than a part is drawn with";
 					free(uncompressed);
+					free(layout_parts);
 					return FALSE;
 				}
 				palette->vertex_buffer = &part->vertex_buffer;
@@ -1565,10 +1597,9 @@ static boolean geometries_make(
 					source->strip_index_count - 2, strips))
 			{
 				free(uncompressed);
+				free(layout_parts);
 				return FALSE;
 			}
-			vertices += source->vertex_count;
-			strips += source->strip_index_count;
 			scratch += source->vertex_count;
 		}
 		first += count;
@@ -1577,6 +1608,7 @@ static boolean geometries_make(
 	made->model.geometries.address = made->geometries;
 	made->model.geometries.definition = NULL;
 	free(uncompressed);
+	free(layout_parts);
 
 	return TRUE;
 }
