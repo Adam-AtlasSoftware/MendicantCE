@@ -24,6 +24,7 @@ asks: about 400 KB).
 #include "tag_files/tag_groups.h"
 #include "tag_files/tag_files.h"
 
+#include "model_part_palette.h"
 #include "object_mesh.h"
 
 #include <xtl.h>
@@ -117,6 +118,8 @@ static boolean object_mesh_add_part(
 	long first_vertex = mesh->vertex_count;
 	long index_count;
 	long index;
+	byte const *palette;
+	short palette_count;
 
 	/* (only what the game draws, opaque) */
 	if (TEST_FLAG(part->flags, _object_mesh_part_stripped_bit))
@@ -165,7 +168,10 @@ static boolean object_mesh_add_part(
 		return TRUE;
 	}
 
-	/* its vertices, with their nodes */
+	/* its vertices, with their nodes (a part of a model of many nodes
+	names its palette's nodes, kept by its vertex buffer, its local nodes
+	flag cleared: whatever the flag says, as the raster skins it) */
+	palette_count = model_part_palette(vertex_buffer, model->nodes.count, &palette);
 	for (index = 0; index < vertex_buffer->count; index++)
 	{
 		struct object_mesh_vertex *out = &mesh->vertices[mesh->vertex_count + index];
@@ -191,21 +197,9 @@ static boolean object_mesh_add_part(
 			node1 = in->nodes[1];
 			weight = in->node_weights[0];
 		}
-		/* (a part with its own node map, which this build's part doesn't
-		carry: held to the node its middle is on; a tree's trunk, a rock) */
-		if (TEST_FLAG(part->flags, _object_mesh_part_local_nodes_bit))
-		{
-			node0 = node1 = VALID_INDEX(part->centroid_primary_node_index, mesh->node_count) ?
-				part->centroid_primary_node_index : 0;
-			weight = 1.f;
-		}
-		if (!VALID_INDEX(node0, mesh->node_count))
-			node0 = 0;
-		if (!VALID_INDEX(node1, mesh->node_count))
-		{
-			node1 = node0;
-			weight = 1.f;
-		}
+		model_part_palette_vertex_nodes(palette, palette_count,
+			TEST_FLAG(part->flags, _object_mesh_part_local_nodes_bit), part->centroid_primary_node_index,
+			mesh->node_count, &node0, &node1, &weight);
 		if (!valid_real(out->position.x) || !valid_real(out->position.y) || !valid_real(out->position.z))
 			out->position.x = out->position.y = out->position.z = 0.f;
 		out->nodes[0] = (byte)node0;

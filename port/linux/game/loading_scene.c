@@ -41,6 +41,7 @@ map is disposed of.
 #include "cseries/cseries_windows.h"
 
 #include "../src/loading_scene.h"
+#include "model_part_palette.h"
 
 #include <xtl.h>
 #include <stdlib.h>
@@ -409,6 +410,8 @@ static void loading_scene_add_part(
 	unsigned long triangle_offset;
 	unsigned long triangle_count = 0;
 	struct loading_scene_model_shader_reference const *reference;
+	byte const *palette;
+	short palette_count;
 
 	if (builder->part_count >= LOADING_SCENE_MAXIMUM_PARTS ||
 		TEST_FLAG(source->flags, _loading_scene_part_stripped_bit) ||
@@ -450,6 +453,9 @@ static void loading_scene_add_part(
 		struct loading_scene_vertex *out;
 		unsigned short const *list = (unsigned short const *)indices;
 
+		/* (a part of a model of many nodes names its palette's nodes, kept
+		by its vertex buffer, as the raster skins it) */
+		palette_count = model_part_palette(vertex_buffer, model->nodes.count, &palette);
 		vertex_offset = loading_scene_reserve(builder, (unsigned long)vertex_buffer->count * sizeof(*out), 4);
 		out = builder->failed ? NULL : (struct loading_scene_vertex *)(builder->data + vertex_offset);
 		for (index = 0; out && index < vertex_buffer->count; index++, out++)
@@ -458,6 +464,8 @@ static void loading_scene_add_part(
 			real_vector3d normal;
 			real_point2d texcoord;
 			long node;
+			long node1;
+			real weight = 1.f;
 
 			if (vertex_buffer->type == _rasterizer_vertex_type_model_compressed)
 			{
@@ -480,7 +488,14 @@ static void loading_scene_add_part(
 			}
 			if (matrices && node_count > 0)
 			{
-				real_matrix4x3 const *matrix = &matrices[VALID_INDEX(node, node_count) ? node : 0];
+				real_matrix4x3 const *matrix;
+
+				/* (its first node, as the model's; a part's flag not asked:
+				as before, a part with no palette names the model's) */
+				node1 = node;
+				model_part_palette_vertex_nodes(palette, palette_count, FALSE, NONE, node_count,
+					&node, &node1, &weight);
+				matrix = &matrices[node];
 
 				matrix4x3_transform_point(matrix, &position, &position);
 				matrix4x3_transform_vector(matrix, &normal, &normal);

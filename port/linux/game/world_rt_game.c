@@ -56,8 +56,8 @@ render-only.
 #include "world_scene.h"
 #include "structure_bsp_cache.h"
 #include "custom_edition_cache.h"
-#include "mcc_cache.h"
 #include "model_detail.h"
+#include "model_part_palette.h"
 #include "render/render.h"
 #include "render/render_sprite.h"
 #include "rasterizer/rasterizer_console_vars.h"
@@ -1602,22 +1602,13 @@ what it adds) */
 	scale[1] = model->base_map_scale.j != 0.0f ? model->base_map_scale.j : 1.0f;
 	if (filled)
 	{
-		byte const *local_nodes = NULL;
-		short local_node_count = 0;
+		byte const *palette;
+		short palette_count;
 
-		if (TEST_FLAG(part->flags, _world_rt_model_part_local_nodes_bit))
-		{
-			byte const *mcc_nodes = NULL;
-			short mcc_count;
-
-			local_node_count = custom_edition_part_palette(vertex_buffer, &local_nodes);
-			mcc_count = mcc_cache_part_palette(vertex_buffer, &mcc_nodes);
-			if (mcc_count > 0 && mcc_nodes)
-			{
-				local_node_count = mcc_count;
-				local_nodes = mcc_nodes;
-			}
-		}
+		/* (a part of a model of many nodes names its palette's nodes,
+		kept by its vertex buffer, its local nodes flag cleared: whatever
+		the flag says, as the raster skins it) */
+		palette_count = model_part_palette(vertex_buffer, model->nodes.count, &palette);
 		material_describe(reference->shader.index, &mesh->materials[mesh->material_count]);
 		mesh->materials[mesh->material_count].region = region;
 		/* (an environment shader on a model: drawn as a model's, its own
@@ -1661,32 +1652,9 @@ what it adds) */
 				node1 = in->nodes[1];
 				weight = in->node_weights[0];
 			}
-			/* (Custom Edition / MCC / mod >44-bone parts carry a local node
-			palette mapping per-vertex indices to model node indices; remap
-			through that palette so RT/unified skinning matches raster 100%,
-			falling back to centroid_primary_node_index only when no palette
-			is available) */
-			if (TEST_FLAG(part->flags, _world_rt_model_part_local_nodes_bit))
-			{
-				if (local_nodes && local_node_count > 0)
-				{
-					node0 = VALID_INDEX(node0, local_node_count) ? (long)local_nodes[node0] : 0;
-					node1 = VALID_INDEX(node1, local_node_count) ? (long)local_nodes[node1] : node0;
-				}
-				else
-				{
-					node0 = node1 = VALID_INDEX(part->centroid_primary_node_index, node_count) ?
-						part->centroid_primary_node_index : 0;
-					weight = 1.0f;
-				}
-			}
-			if (!VALID_INDEX(node0, node_count))
-				node0 = 0;
-			if (!VALID_INDEX(node1, node_count))
-			{
-				node1 = node0;
-				weight = 1.0f;
-			}
+			model_part_palette_vertex_nodes(palette, palette_count,
+				TEST_FLAG(part->flags, _world_rt_model_part_local_nodes_bit), part->centroid_primary_node_index,
+				node_count, &node0, &node1, &weight);
 			if (!valid_real(out->position[0]) || !valid_real(out->position[1]) || !valid_real(out->position[2]))
 				out->position[0] = out->position[1] = out->position[2] = 0.0f;
 			if (!valid_real(out->uv[0]) || !valid_real(out->uv[1]))

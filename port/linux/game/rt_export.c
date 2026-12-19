@@ -59,6 +59,7 @@ layouts, node indices and strip winding), all of each mesh kept here.
 #include "structures/structure_bsp_definitions.h"
 #include "tag_files/tag_groups.h"
 
+#include "model_part_palette.h"
 #include "rt_export.h"
 #include "world_proxies_source.h"
 #include "world_rt.h"
@@ -496,6 +497,8 @@ static long model_part_append(struct rt_export_mesh *mesh, struct model const *m
 	long stride, index_count, index, first_vertex = mesh->vertex_count, added = 0;
 	long material;
 	float scale[2];
+	byte const *palette;
+	short palette_count;
 
 	if (TEST_FLAG(part->flags, _rt_export_part_stripped_bit) || !VALID_INDEX(part->shader_index, model->shaders.count))
 		return 0;
@@ -530,6 +533,10 @@ static long model_part_append(struct rt_export_mesh *mesh, struct model const *m
 	scale as it is drawn: rasterizer_model_begin_parameters') */
 	scale[0] = model->base_map_scale.i != 0.0f ? model->base_map_scale.i : 1.0f;
 	scale[1] = model->base_map_scale.j != 0.0f ? model->base_map_scale.j : 1.0f;
+	/* (a part of a model of many nodes names its palette's nodes, kept by
+	its vertex buffer, its local nodes flag cleared: whatever the flag says,
+	as the raster skins it) */
+	palette_count = model_part_palette(vertex_buffer, model->nodes.count, &palette);
 	for (index = 0; index < vertex_buffer->count; index++)
 	{
 		float position[3], normal[3], tangent[3], binormal[3], uv[2], out[RT_EXPORT_VERTEX_FLOATS], a[3], b[3], na[3], nb[3],
@@ -567,21 +574,9 @@ static long model_part_append(struct rt_export_mesh *mesh, struct model const *m
 			node1 = in->nodes[1];
 			weight = in->node_weights[0];
 		}
-		/* (a part with its own node map, which this build's part does not
-		carry: held to the node its middle is on, as object_mesh.c holds it) */
-		if (TEST_FLAG(part->flags, _rt_export_part_local_nodes_bit))
-		{
-			node0 = node1 = VALID_INDEX(part->centroid_primary_node_index, node_count) ?
-				part->centroid_primary_node_index : 0;
-			weight = 1.0f;
-		}
-		if (!VALID_INDEX(node0, node_count))
-			node0 = 0;
-		if (!VALID_INDEX(node1, node_count))
-		{
-			node1 = node0;
-			weight = 1.0f;
-		}
+		model_part_palette_vertex_nodes(palette, palette_count,
+			TEST_FLAG(part->flags, _rt_export_part_local_nodes_bit), part->centroid_primary_node_index,
+			node_count, &node0, &node1, &weight);
 		weight = valid_real(weight) ? PIN(weight, 0.0f, 1.0f) : 1.0f;
 		apply(skin[node0], position, a, TRUE);
 		apply(skin[node1], position, b, TRUE);

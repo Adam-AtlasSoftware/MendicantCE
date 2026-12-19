@@ -172,6 +172,7 @@ symbols in this file:
 #include "rasterizer/xbox/shader_transparent_chicago_preprocessor.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "draw_bounds.h" /* port: port/linux/game/draw_bounds.c */
+#include "model_part_palette.h" /* port: port/linux/game/model_part_palette.c */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
 int lt_lights_skip_fake_volume_cone(void const *shader); /* port: port/linux/game/lt_lights.c */
 /* port: a static BSP glass or water group's bounds (below) */
@@ -4144,6 +4145,8 @@ static boolean transparent_model_world_bounds(
 	byte *data = NULL;
 	long i, k, stride;
 	boolean valid = TRUE;
+	byte const *palette;
+	short palette_count;
 
 	if (!group->shader || !shader_type_is_transparent(group->shader->base.type) ||
 		!shader_type_is_valid_for_model(group->shader->base.type) ||
@@ -4162,6 +4165,9 @@ static boolean transparent_model_world_bounds(
 		return FALSE;
 	}
 	stride = rasterizer_geometry_get_vertex_size(vertices->type);
+	/* port: a part of a model of many nodes names its palette's nodes, as
+	   rasterizer_model_part_skinning skins it (model_part_palette.c) */
+	palette_count = model_part_palette(vertices, group->node_matrix_count, &palette);
 	IDirect3DVertexBuffer8_Lock(vertices->hardware_format, 0, 0, &data, D3DLOCK_READONLY);
 	if (!data)
 	{
@@ -4207,6 +4213,18 @@ static boolean transparent_model_world_bounds(
 				{
 					valid = FALSE;
 				}
+			}
+			if (palette_count > 0)
+			{
+				long node0 = nodes[0], node1 = nodes[1];
+				real weight = weights[0];
+
+				/* port: (a second node past the palette is the first: its
+				   weight then moves the vertex the same) */
+				model_part_palette_vertex_nodes(palette, palette_count, FALSE, NONE,
+					group->node_matrix_count, &node0, &node1, &weight);
+				nodes[0] = (short)node0;
+				nodes[1] = (short)node1;
 			}
 			for (node = 0; valid && node < 2; ++node)
 			{
