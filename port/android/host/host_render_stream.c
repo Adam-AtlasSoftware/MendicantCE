@@ -548,6 +548,7 @@ static const uint32_t record_minimum[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_VR_EYE_TINT] = sizeof(struct xgpu_stream_vr_values) + 3 * sizeof(float),
 	[XGPU_STREAM_WORLD_RT_KEYFRAMES] = sizeof(struct xgpu_stream_world_rt_keyframes),
 	[XGPU_STREAM_PHOTO_MODE] = sizeof(struct xgpu_stream_photo_mode),
+	[XGPU_STREAM_MOD_SKIN] = sizeof(struct xgpu_stream_mod_skin),
 };
 
 struct host_render_decoder *host_render_decoder_new(const struct host_render_backend *backend,
@@ -1317,6 +1318,24 @@ static int decode_record(struct host_render_decoder *decoder, const unsigned cha
 	case XGPU_STREAM_PHOTO_MODE:
 		CALL(photo_mode, (const void *)start);
 		break;
+	case XGPU_STREAM_MOD_SKIN:
+	{
+		const struct xgpu_stream_mod_skin *skin = (const void *)start;
+		uint32_t palette = skin->kind == XGPU_STREAM_MOD_SKIN_PALETTE;
+		uint64_t bytes = skin->kind == XGPU_STREAM_MOD_SKIN_DRAW ? 0 : (uint64_t)skin->count *
+			(palette ? XGPU_STREAM_MOD_SKIN_MATRIX_BYTES : XGPU_STREAM_MOD_SKIN_VERTEX_BYTES);
+
+		/* (a palette of more bones than a rig has, a part of more vertices
+		than a part has, data of other bytes than its count's, or a kind
+		past the last is refused: the stream stops) */
+		if (skin->kind > XGPU_STREAM_MOD_SKIN_DRAW ||
+			skin->count > (palette ? XGPU_STREAM_MOD_SKIN_BONES : XGPU_STREAM_MOD_SKIN_VERTICES) ||
+			bytes != skin->size ||
+			(skin->size && !data_inside(decoder, start, size, skin->data, skin->size)))
+			return XGPU_STREAM_ERROR_BOUNDS;
+		CALL(mod_skin, skin);
+		break;
+	}
 	case XGPU_STREAM_TARGET_CREATE:
 		CALL(target_create, (const void *)start);
 		break;

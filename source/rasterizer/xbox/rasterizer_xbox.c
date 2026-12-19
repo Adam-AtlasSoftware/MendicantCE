@@ -1336,6 +1336,9 @@ void rasterizer_set_model_skinning(
 		"c:\\halo\\SOURCE\\rasterizer\\xbox\\rasterizer_xbox.c",
 		2751,
 		skinning->node_matrix_count>0 && skinning->node_matrix_count<=MAXIMUM_NODES_PER_MODEL);
+	/* port: a mod's model with a rig and a skin: its palette to the
+	renderer for its parts' draws (port/linux/game/mod_models.c) */
+	mod_models_rig_skinning(skinning->node_matrices);
 #ifdef HALO_VR
 	{
 		/* port: the VR mode's left-hander's first-person weapon and hands
@@ -1396,6 +1399,9 @@ void rasterizer_model_part_skinning(
 	byte const *nodes;
 	short node_count, node_index;
 
+	/* port: a mod's skinned part's joints named for its draws
+	(port/linux/game/mod_models.c) */
+	mod_models_rig_part(vertex_buffer);
 	if (!many_node_matrices)
 		return;
 	node_count = custom_edition_part_palette(vertex_buffer, &nodes);

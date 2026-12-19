@@ -36,6 +36,7 @@ struct mod_model
 	short skin_bones;
 	unsigned long rig_bytes;
 	unsigned long skin_bytes;
+	byte *skin_sent;
 };
 struct mod_model_override { struct mod_model *model; };
 

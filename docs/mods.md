@@ -461,9 +461,13 @@ mods/
 
 The game's code is `port/linux/game/mod_rigs.c`. A rig is read and checked
 as its model is made or read again, and its memory counts against the mods'
-memory; the helpers are worked out for each draw once the renderers
-skin to them (the Vulkan renderer's helper-bone skinning). Until then a
-model's vertices are skinned to its own nodes, two a vertex, as before.
+memory. Each draw of a model with a rig works out its bones from its nodes
+as that draw poses them, kept beside the draw for the frame (found by the
+node matrices its skinning holds, a queued draw's copy of them too); a
+model with a skin sends them to the renderer with its parts' joints
+(`xgpu_stream.h`'s `MOD_SKIN` records), which skins its parts to them. A
+draw of a model without a rig costs nothing more, and a renderer that does
+not skin to the helpers draws the model by its nodes, two a vertex.
 
 ### Skins
 

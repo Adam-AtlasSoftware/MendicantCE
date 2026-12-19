@@ -57,14 +57,18 @@ and the model played without it. Nothing a machine simulates reads either.
 #include "cseries.h"
 #include "cseries/cseries_windows.h"
 #include "errors.h"
+#include "game/game.h"
 #include "cache/cache_files.h"
 #include "main/console.h"
 #include "math/real_math.h"
 #include "models/model_definitions.h"
 #include "models/models.h"
+#include "objects/object_definitions.h"
+#include "objects/objects.h"
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "rasterizer/rasterizer_model_types.h"
+#include "render/render.h"
 #include "tag_files/tag_groups.h"
 #include "mods.h"
 #include "mod_rigs.h"
@@ -82,6 +86,12 @@ char *tag_get_name(long tag_index);
 unsigned long tag_get_group_tag(long tag_index);
 
 /* ---------- constants */
+
+/* the renderer's MOD_SKIN records (port/linux/src/xgpu_stream.h's
+XGPU_STREAM_MOD_SKIN_*: the same) */
+#define XGPU_STREAM_MOD_SKIN_PART 0u
+#define XGPU_STREAM_MOD_SKIN_PALETTE 1u
+#define XGPU_STREAM_MOD_SKIN_DRAW 2u
 
 /* a model tag's file: tags\<its name>.gbxmodel (Halo PC's), else
 tags\<its name>.model (the Xbox's) */
@@ -331,6 +341,8 @@ struct mod_model
 	char *rig_path;
 	unsigned long rig_size;
 	unsigned long rig_stamp[2];
+	/* its skin's parts sent to the renderer (one a part; NULL none yet) */
+	byte *skin_sent;
 	/* the mods' memory its rig and its skin hold */
 	unsigned long rig_bytes;
 	unsigned long skin_bytes;
@@ -343,6 +355,29 @@ struct mod_model
 	unsigned long skin_stamp[2];
 	/* the rig's bones it was read against (0: no rig) */
 	short skin_bones;
+};
+
+/* a draw's rig palette: its bones' skin matrices, found this frame by the
+skin matrices the draw's skinning holds (key; NULL once the draw is over) */
+struct rig_palette
+{
+	void const *key;
+	short bone_count;
+	short capacity;
+	/* a copy's of the renderer's memory pool: RIG_COPY_QUEUED (released with
+	the transparent geometry's queue) or RIG_COPY_WINDOW (with the window);
+	else a draw's own */
+	short copy;
+	/* its model has a skin (its parts' draws are skinned by it) */
+	short skinned;
+	float (*matrices)[12];
+};
+
+enum
+{
+	RIG_COPY_NONE,
+	RIG_COPY_QUEUED,
+	RIG_COPY_WINDOW
 };
 
 /* a model of the map drawn from a file: the map's own definition, given
@@ -362,7 +397,25 @@ static struct
 	their geometry takes */
 	struct mod_model *models;
 	unsigned long contiguous_bytes;
+	/* the rigs' springs' state (per object and model), and the game time it
+	was last aged at */
+	struct mod_rig_states *rig_states;
+	double rig_states_aged;
+	/* this frame's draws' palettes (rig_palette_count of them, in frame
+	rig_palette_frame), by their skin matrices; their buffers kept from
+	frame to frame */
+	struct rig_palette *rig_palettes;
+	long rig_palette_count;
+	long rig_palette_capacity;
+	long rig_palette_frame;
+	/* the renderer's skinning: a palette sent for the draws that follow,
+	and the part they draw (its key, 0 none) */
+	boolean rig_palette_sent;
+	unsigned long rig_part_sent;
 } mod_models_globals;
+
+/* (the renderer's: xgpu_stream_encode.c) */
+void xgpu_backend_mod_skin(unsigned long kind, unsigned long key, const void *data, unsigned long count);
 
 /* ---------- private code */
 
@@ -1298,6 +1351,8 @@ static void mod_model_free(
 		mod_skin_delete(made->skin);
 	if (made->skin_path)
 		free(made->skin_path);
+	if (made->skin_sent)
+		free(made->skin_sent);
 	free(made);
 
 	return;
@@ -1940,6 +1995,9 @@ static void model_rig_update(
 	made->rig_path = NULL;
 	mods_memory_give(made->rig_bytes);
 	made->rig_bytes = 0;
+	/* (its objects' springs start again; others' keep theirs) */
+	if (mod_models_globals.rig_states)
+		mod_rig_states_forget(mod_models_globals.rig_states, (unsigned long)made->tag_index);
 	if (file == NONE)
 		return;
 	made->rig_path = malloc(strlen(port_mods_file_path(file)) + 1);
@@ -2001,8 +2059,11 @@ static void model_skin_update(
 		mod_skin_delete(made->skin);
 	if (made->skin_path)
 		free(made->skin_path);
+	if (made->skin_sent)
+		free(made->skin_sent);
 	made->skin = NULL;
 	made->skin_path = NULL;
+	made->skin_sent = NULL;
 	mods_memory_give(made->skin_bytes);
 	made->skin_bytes = 0;
 	if (file == NONE)
@@ -2234,6 +2295,12 @@ void mod_models_tags_unloaded(
 	}
 	if (mod_models_globals.overrides)
 		free(mod_models_globals.overrides);
+	mod_rig_states_delete(mod_models_globals.rig_states);
+	for (index = 0; index < mod_models_globals.rig_palette_capacity; index++)
+	{
+		free(mod_models_globals.rig_palettes[index].matrices);
+	}
+	free(mod_models_globals.rig_palettes);
 	memset(&mod_models_globals, 0, sizeof(mod_models_globals));
 
 	return;
@@ -2262,6 +2329,198 @@ short mod_models_part_palette(
 	return 0;
 }
 
+/* a model's nodes' skin matrices (rows, as the vertex shader's node
+constants) for its object's own pose as the game has it this frame (between
+the ticks), or FALSE if the object is not one of this model */
+static boolean rig_object_pose(
+	struct mod_model const *made,
+	long model_index,
+	long object_index,
+	short node_count,
+	float (*rows)[12])
+{
+	struct object_datum *object = object_try_and_get(object_index);
+	struct object_definition *definition;
+	real_matrix4x3 const *node_matrices;
+	short node_index;
+
+	if (!object)
+		return FALSE;
+	definition = object_definition_get(object->definition_index);
+	if (!definition || definition->object.model.index != model_index ||
+		object->object.node_matrices.size < node_count * (long)sizeof(real_matrix4x3))
+	{
+		return FALSE;
+	}
+	node_matrices = object_get_node_matrices(object_index);
+	for (node_index = 0; node_index < node_count; node_index++)
+	{
+		struct model_node const *node = TAG_BLOCK_GET_ELEMENT(&made->model.nodes, node_index, struct model_node);
+		real_matrix4x3 skin;
+
+		matrix4x3_multiply(&node_matrices[node_index], &node->runtime_default_inverse_matrix, &skin);
+		rig_matrix_rows(&skin, rows[node_index]);
+	}
+
+	return TRUE;
+}
+
+/* a new palette of this frame for the draw of the skin matrices `key`, of
+`bone_count` bones (the last frame's forgotten first); NULL if memory is
+out */
+static struct rig_palette *rig_palette_new(
+	void const *key,
+	short bone_count)
+{
+	struct rig_palette *entry;
+
+	if (mod_models_globals.rig_palette_frame != render.frame_index)
+	{
+		mod_models_globals.rig_palette_frame = render.frame_index;
+		mod_models_globals.rig_palette_count = 0;
+	}
+	if (mod_models_globals.rig_palette_count == mod_models_globals.rig_palette_capacity)
+	{
+		long capacity = mod_models_globals.rig_palette_capacity ? mod_models_globals.rig_palette_capacity * 2 : 16;
+		struct rig_palette *palettes = realloc(mod_models_globals.rig_palettes, (size_t)capacity * sizeof(*palettes));
+
+		if (!palettes)
+			return NULL;
+		csmemset(palettes + mod_models_globals.rig_palette_capacity, 0,
+			(size_t)(capacity - mod_models_globals.rig_palette_capacity) * sizeof(*palettes));
+		mod_models_globals.rig_palettes = palettes;
+		mod_models_globals.rig_palette_capacity = capacity;
+	}
+	entry = &mod_models_globals.rig_palettes[mod_models_globals.rig_palette_count];
+	if (entry->capacity < bone_count)
+	{
+		float (*matrices)[12] = realloc(entry->matrices, (size_t)bone_count * sizeof(*matrices));
+
+		if (!matrices)
+			return NULL;
+		entry->matrices = matrices;
+		entry->capacity = bone_count;
+	}
+	entry->key = key;
+	entry->bone_count = bone_count;
+	entry->copy = RIG_COPY_NONE;
+	entry->skinned = FALSE;
+	mod_models_globals.rig_palette_count++;
+
+	return entry;
+}
+
+/* this frame's palette found by the skin matrices `key`, NULL if none */
+static struct rig_palette *rig_palette_find(
+	void const *key)
+{
+	long index;
+
+	if (!key || !mod_models_globals.rig_palette_count || mod_models_globals.rig_palette_frame != render.frame_index)
+		return NULL;
+	/* (the latest first: a key of the stack's is the latest draw's) */
+	for (index = mod_models_globals.rig_palette_count - 1; index >= 0; index--)
+	{
+		if (mod_models_globals.rig_palettes[index].key == key)
+			return &mod_models_globals.rig_palettes[index];
+	}
+
+	return NULL;
+}
+
+short mod_models_rig_pose(
+	long model_index,
+	real_matrix4x3 const *skin_matrices,
+	short node_count,
+	long object_index,
+	real const *function_values)
+{
+	struct mod_model_override *override = override_get(model_index);
+	struct mod_rig *rig;
+	struct mod_rig_instance instance;
+	float nodes[MOD_RIG_NODES_MAXIMUM][12];
+	double ticks;
+	short node_index;
+	struct rig_palette *palette;
+
+	if (!override || !override->model || !override->model->rig || !skin_matrices)
+	{
+		return 0;
+	}
+	rig = override->model->rig;
+	node_count = (short)MIN(node_count, MOD_RIG_NODES_MAXIMUM);
+	csmemset(&instance, 0, sizeof(instance));
+	/* the time of the frame drawn, between the ticks (render_interpolation.c) */
+	ticks = (double)game_time_get() - (double)render_interpolation_ticks_behind();
+	instance.game_seconds = ticks > 0.0 ? ticks / TICKS_PER_SECOND : 0.0;
+	instance.node_count = node_count;
+	instance.node_matrices = (float const (*)[12])nodes;
+	for (node_index = 0; node_index < 4; node_index++)
+	{
+		instance.functions[node_index] = function_values ? function_values[node_index] : 0.f;
+	}
+	instance.camera[0] = render.camera.position.x;
+	instance.camera[1] = render.camera.position.y;
+	instance.camera[2] = render.camera.position.z;
+	/* an object's springs: stepped once a frame (mod_rig_step does nothing
+	more for its other draws) from the object's own pose, or if the model
+	is not its object's (a first-person model) from the pose of its first
+	draw */
+	if (mod_rig_spring_count(rig) && object_index != NONE &&
+		(mod_models_globals.rig_states || (mod_models_globals.rig_states = mod_rig_states_new())))
+	{
+		/* (each instance's springs are forgotten once it is not drawn: once a
+		frame) */
+		if (instance.game_seconds != mod_models_globals.rig_states_aged)
+		{
+			mod_rig_states_age(mod_models_globals.rig_states, instance.game_seconds);
+			mod_models_globals.rig_states_aged = instance.game_seconds;
+		}
+		instance.key = ((unsigned long long)(unsigned long)object_index << 32) |
+			((unsigned long long)(unsigned long)model_index & 0xffffffffULL);
+		if (!rig_object_pose(override->model, model_index, object_index, node_count, nodes))
+		{
+			for (node_index = 0; node_index < node_count; node_index++)
+			{
+				rig_matrix_rows(&skin_matrices[node_index], nodes[node_index]);
+			}
+		}
+		mod_rig_step(rig, mod_models_globals.rig_states, &instance, NULL, NULL);
+	}
+	/* the draw's own pose (the legs alone, a mirror's, a shadow's), its
+	springs as the step left them, into this frame's palette of the draw */
+	palette = rig_palette_new(skin_matrices, mod_rig_bone_count(rig));
+	if (!palette)
+	{
+		return 0;
+	}
+	palette->skinned = override->model->skin != NULL;
+	for (node_index = 0; node_index < node_count; node_index++)
+	{
+		rig_matrix_rows(&skin_matrices[node_index], nodes[node_index]);
+	}
+	if (mod_rig_evaluate(rig, mod_models_globals.rig_states, &instance, palette->matrices, NULL) != MOD_RIG_OK)
+	{
+		palette->key = NULL;
+		return 0;
+	}
+
+	return mod_rig_bone_count(rig);
+}
+
+void mod_models_game_state_rewritten(
+	void)
+{
+	/* (a checkpoint's revert or a game loaded: every object's springs start
+	again) */
+	if (mod_models_globals.rig_states)
+	{
+		mod_rig_states_clear(mod_models_globals.rig_states);
+	}
+
+	return;
+}
+
 struct mod_skin_vertex const *mod_models_part_skin(
 	struct vertex_buffer const *vertex_buffer,
 	long *count)
@@ -2282,4 +2541,157 @@ struct mod_skin_vertex const *mod_models_part_skin(
 	}
 
 	return NULL;
+}
+
+void mod_models_rig_drawn(
+	void const *skin_matrices)
+{
+	struct rig_palette *entry;
+
+	while ((entry = rig_palette_find(skin_matrices)) != NULL)
+	{
+		entry->key = NULL;
+	}
+
+	return;
+}
+
+void mod_models_rig_copied(
+	void const *skin_matrices,
+	void const *copy,
+	boolean for_window)
+{
+	struct rig_palette *entry;
+	struct rig_palette *copied;
+	float (*matrices)[12];
+	short bone_count;
+	short skinned;
+
+	/* (the pool's memory is used again within a frame: whatever was copied
+	there before, of a draw with a rig or not, is not this draw's) */
+	mod_models_rig_drawn(copy);
+	entry = rig_palette_find(skin_matrices);
+	if (!entry || !copy)
+	{
+		return;
+	}
+	/* (the entries may move as another is made; their matrices do not) */
+	matrices = entry->matrices;
+	bone_count = entry->bone_count;
+	skinned = entry->skinned;
+	copied = rig_palette_new(copy, bone_count);
+	if (copied)
+	{
+		copied->skinned = skinned;
+		csmemcpy(copied->matrices, matrices, (size_t)bone_count * sizeof(*matrices));
+		copied->copy = for_window ? RIG_COPY_WINDOW : RIG_COPY_QUEUED;
+	}
+
+	return;
+}
+
+short mod_models_rig_palette(
+	void const *skin_matrices,
+	float const (**palette)[12])
+{
+	struct rig_palette *entry;
+
+	if (!mod_models_globals.rig_palette_count || !(entry = rig_palette_find(skin_matrices)))
+	{
+		return 0;
+	}
+	*palette = (float const (*)[12])entry->matrices;
+
+	return entry->bone_count;
+}
+
+void mod_models_rig_pool_released(
+	boolean window_too)
+{
+	long index;
+
+	if (mod_models_globals.rig_palette_frame != render.frame_index)
+	{
+		return;
+	}
+	for (index = 0; index < mod_models_globals.rig_palette_count; index++)
+	{
+		struct rig_palette *entry = &mod_models_globals.rig_palettes[index];
+
+		if (entry->copy == RIG_COPY_QUEUED || (window_too && entry->copy == RIG_COPY_WINDOW))
+			entry->key = NULL;
+	}
+
+	return;
+}
+
+void mod_models_rig_skinning(
+	void const *skin_matrices)
+{
+	struct rig_palette *entry = rig_palette_find(skin_matrices);
+
+	if (entry && entry->skinned)
+	{
+		xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PALETTE, 0, entry->matrices, (unsigned long)entry->bone_count);
+		mod_models_globals.rig_palette_sent = TRUE;
+		mod_models_globals.rig_part_sent = 0;
+	}
+	else if (mod_models_globals.rig_palette_sent)
+	{
+		/* (the draws that follow are not of a skinned model's) */
+		xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PALETTE, 0, NULL, 0);
+		mod_models_globals.rig_palette_sent = FALSE;
+		mod_models_globals.rig_part_sent = 0;
+	}
+
+	return;
+}
+
+void mod_models_rig_part(
+	struct vertex_buffer const *vertex_buffer)
+{
+	struct mod_model *made;
+	unsigned long key = 0;
+	long count = 0;
+
+	if (!mod_models_globals.rig_palette_sent)
+	{
+		return;
+	}
+	for (made = mod_models_globals.models; made && !key; made = made->next)
+	{
+		long index;
+
+		if (!made->skin || !made->rig)
+			continue;
+		for (index = 0; index < made->part_count; index++)
+		{
+			struct mod_skin_vertex const *joints;
+
+			if (&made->parts[index].vertex_buffer != vertex_buffer)
+				continue;
+			joints = mod_skin_part(made->skin, index, &count);
+			if (!joints || !count)
+				break;
+			key = (unsigned long)joints;
+			/* (a part's joints sent once) */
+			if (!made->skin_sent)
+				made->skin_sent = calloc((size_t)made->part_count, 1);
+			if (made->skin_sent && !made->skin_sent[index])
+			{
+				xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PART, key, joints, (unsigned long)count);
+				made->skin_sent[index] = TRUE;
+			}
+			if (!made->skin_sent)
+				key = 0;
+			break;
+		}
+	}
+	if (key != mod_models_globals.rig_part_sent)
+	{
+		xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_DRAW, key, NULL, key ? (unsigned long)count : 0);
+		mod_models_globals.rig_part_sent = key;
+	}
+
+	return;
 }

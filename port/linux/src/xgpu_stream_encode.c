@@ -1593,6 +1593,46 @@ void xgpu_backend_world_rt_keyframes(const struct xgpu_world_rt_keyframe_header 
 	record_body->pad = 0;
 }
 
+void xgpu_backend_mod_skin(unsigned long kind, unsigned long key, const void *data, unsigned long count)
+{
+	struct xgpu_stream_mod_skin *record_body;
+	unsigned char *place;
+	uint32_t size, data_address = 0;
+
+	if (!stream.open || kind > XGPU_STREAM_MOD_SKIN_DRAW || (kind != XGPU_STREAM_MOD_SKIN_DRAW && count && !data) ||
+		count > (kind == XGPU_STREAM_MOD_SKIN_PALETTE ? XGPU_STREAM_MOD_SKIN_BONES : XGPU_STREAM_MOD_SKIN_VERTICES))
+		return;
+	size = kind == XGPU_STREAM_MOD_SKIN_DRAW ? 0 : (uint32_t)count * (kind == XGPU_STREAM_MOD_SKIN_PART ?
+		XGPU_STREAM_MOD_SKIN_VERTEX_BYTES : XGPU_STREAM_MOD_SKIN_MATRIX_BYTES);
+	if (size <= stream.inline_limit)
+	{
+		record_body = record_data(XGPU_STREAM_MOD_SKIN, sizeof(*record_body), size, &place);
+		if (size)
+		{
+			memcpy(place, data, size);
+			data_address = STREAM_ADDRESS(place);
+		}
+	}
+	else
+	{
+		unsigned char *copy;
+
+		asides_reserve(1);
+		copy = stream_allocate(XGPU_STREAM_DATA_ALIGNMENT, align_up(size, XGPU_STREAM_DATA_ALIGNMENT));
+		if (!copy)
+			return;
+		memcpy(copy, data, size);
+		record_body = record_data(XGPU_STREAM_MOD_SKIN, sizeof(*record_body), 0, &place);
+		data_address = aside(copy);
+	}
+	record_body->kind = (uint32_t)kind;
+	record_body->key = (uint32_t)key;
+	record_body->count = (uint32_t)count;
+	record_body->data = data_address;
+	record_body->size = size;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, unsigned int bounces, unsigned int flags)
 {
 	struct xgpu_stream_photo_mode *record_body;

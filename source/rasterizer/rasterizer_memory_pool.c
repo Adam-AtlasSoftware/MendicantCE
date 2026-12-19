@@ -8,6 +8,7 @@ RASTERIZER_MEMORY_POOL.C
 #include "errors.h"
 #include "real_math.h"
 #include "rasterizer.h"
+#include "mods.h" /* port: port/linux/game/mod_models.c's rig palettes */
 /* Empty reconstructed header removed; no declarations to include. */
 
 /* ---------- globals */
@@ -45,6 +46,9 @@ void rasterizer_memory_pool_begin(
 {
 	global_memory_index = 0;
 	global_memory_window_start = RASTERIZER_MEMORY_POOL_SIZE;
+	/* port: and the mods' rigs' palettes of the copies in it
+	(port/linux/game/mod_models.c) */
+	mod_models_rig_pool_released(TRUE);
 
 	return;
 }
@@ -124,6 +128,9 @@ void rasterizer_memory_pool_release_queued(
 	void)
 {
 	global_memory_index = 0;
+	/* port: and the mods' rigs' palettes of the copies in it
+	(port/linux/game/mod_models.c) */
+	mod_models_rig_pool_released(FALSE);
 
 	return;
 }

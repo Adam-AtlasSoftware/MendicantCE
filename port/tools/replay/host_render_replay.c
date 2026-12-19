@@ -5244,6 +5244,7 @@ static const char *const record_type_names[XGPU_STREAM_RECORD_TYPES] =
 	[XGPU_STREAM_DYNAMIC_LIGHTS_CHANGE] = "dynamic_lights_change",
 	[XGPU_STREAM_WORLD_RT_KEYFRAMES] = "world_rt_keyframes",
 	[XGPU_STREAM_PHOTO_MODE] = "photo_mode",
+	[XGPU_STREAM_MOD_SKIN] = "mod_skin",
 };
 
 /* the frame just played (n) played again, its CPU time measured into cpu

@@ -966,6 +966,13 @@ static void test_lt_material_names(void *context, const struct xgpu_stream_lt_ma
 		record->size ? checksum(host_pointer(record->data), record->size) : 0u);
 }
 
+static void test_mod_skin(void *context, const struct xgpu_stream_mod_skin *record)
+{
+	(void)context;
+	text_printf(&actual, "mod skin %u %08x %u %08x\n", record->kind, record->key, record->count,
+		record->size ? checksum(host_pointer(record->data), record->size) : 0u);
+}
+
 static int test_vr_supported(void *context)
 {
 	(void)context;
@@ -1032,6 +1039,7 @@ static const struct host_render_backend test_backend =
 	.dynamic_lights_halos = test_dynamic_lights_halos,
 	.lt_effects = test_lt_effects,
 	.lt_material_names = test_lt_material_names,
+	.mod_skin = test_mod_skin,
 	.vr_supported = test_vr_supported,
 	.vr_initialize = test_vr_initialize,
 	.vr_pass = test_vr_pass,
@@ -1769,6 +1777,33 @@ static void test_round_trip(void)
 			free(quads);
 			free(names);
 		}
+		if (frame == 6)
+		{
+			/* a mod's model's skinning: a part's joints (one inline, one past
+			what a record holds inline), palettes, none, and what the
+			encoder refuses (more bones than a rig has, a part's kind past
+			the last) */
+			unsigned char *joints = calloc(XGPU_STREAM_MOD_SKIN_VERTICES, XGPU_STREAM_MOD_SKIN_VERTEX_BYTES);
+			float (*palette)[12] = calloc(XGPU_STREAM_MOD_SKIN_BONES + 1, sizeof(*palette));
+
+			random_bytes(joints, XGPU_STREAM_MOD_SKIN_VERTICES * XGPU_STREAM_MOD_SKIN_VERTEX_BYTES);
+			random_bytes(palette, (XGPU_STREAM_MOD_SKIN_BONES + 1) * sizeof(*palette));
+			xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PART, 0x12345670, joints, 5);
+			text_printf(&expected, "mod skin 0 12345670 5 %08x\n", checksum(joints, 5 * 12));
+			xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PART, 0x12345680, joints, XGPU_STREAM_MOD_SKIN_VERTICES);
+			text_printf(&expected, "mod skin 0 12345680 %u %08x\n", XGPU_STREAM_MOD_SKIN_VERTICES,
+				checksum(joints, XGPU_STREAM_MOD_SKIN_VERTICES * 12));
+			xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PALETTE, 0, palette, 29);
+			text_printf(&expected, "mod skin 1 00000000 29 %08x\n", checksum(palette, 29 * sizeof(*palette)));
+			xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_DRAW, 0x12345670, NULL, 5);
+			text_printf(&expected, "mod skin 2 12345670 5 00000000\n");
+			xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PALETTE, 0, NULL, 0);
+			text_printf(&expected, "mod skin 1 00000000 0 00000000\n");
+			xgpu_backend_mod_skin(XGPU_STREAM_MOD_SKIN_PALETTE, 0, palette, XGPU_STREAM_MOD_SKIN_BONES + 1);
+			xgpu_backend_mod_skin(3, 0, palette, 1);
+			free(joints);
+			free(palette);
+		}
 		if (frame == 7)
 		{
 			struct xgpu_dynamic_lights_block *block = calloc(1, sizeof(*block));
@@ -2117,6 +2152,43 @@ static void test_malformed(void)
 	buffer[7] = guest_address(buffer) + 64;
 	CHECK(host_render_decode(decoder, 0, 32) == 16);
 	CHECK(ring->error == XGPU_STREAM_ERROR_BOUNDS);
+
+	/* a mod skin's palette of more bones than a rig has, or of other bytes
+	than its count's, and a kind past the last: refused */
+	{
+		struct xgpu_stream_mod_skin *skin = (struct xgpu_stream_mod_skin *)buffer;
+
+		memset(skin, 0, sizeof(*skin));
+		/* (its matrices inline, in the record: only the count refuses it) */
+		skin->kind = XGPU_STREAM_MOD_SKIN_PALETTE;
+		skin->count = XGPU_STREAM_MOD_SKIN_BONES + 1;
+		skin->size = skin->count * XGPU_STREAM_MOD_SKIN_MATRIX_BYTES;
+		skin->header = XGPU_STREAM_HEADER(XGPU_STREAM_MOD_SKIN, sizeof(*skin) + skin->size);
+		skin->data = guest_address(buffer) + sizeof(*skin);
+		ring->error = 0;
+		text_clear(&actual);
+		CHECK(host_render_decode(decoder, 0, sizeof(*skin) + skin->size) == 0);
+		CHECK(ring->error == XGPU_STREAM_ERROR_BOUNDS && !actual.length);
+		/* (the same, of a rig's bones: taken) */
+		skin->count = XGPU_STREAM_MOD_SKIN_BONES;
+		skin->size = skin->count * XGPU_STREAM_MOD_SKIN_MATRIX_BYTES;
+		skin->header = XGPU_STREAM_HEADER(XGPU_STREAM_MOD_SKIN, sizeof(*skin) + skin->size);
+		ring->error = 0;
+		CHECK(host_render_decode(decoder, 0, sizeof(*skin) + skin->size) == sizeof(*skin) + skin->size);
+		CHECK(ring->error == XGPU_STREAM_ERROR_NONE && actual.length);
+		text_clear(&actual);
+		skin->header = XGPU_STREAM_HEADER(XGPU_STREAM_MOD_SKIN, sizeof(*skin));
+		skin->count = 2;
+		skin->size = 2 * XGPU_STREAM_MOD_SKIN_MATRIX_BYTES + 4;
+		ring->error = 0;
+		CHECK(host_render_decode(decoder, 0, sizeof(*skin)) == 0);
+		CHECK(ring->error == XGPU_STREAM_ERROR_BOUNDS && !actual.length);
+		skin->kind = 3;
+		skin->count = skin->size = 0;
+		ring->error = 0;
+		CHECK(host_render_decode(decoder, 0, sizeof(*skin)) == 0);
+		CHECK(ring->error == XGPU_STREAM_ERROR_BOUNDS && !actual.length);
+	}
 
 	/* Reject oversized/legacy counts, missing pixels and extra clear bytes.
 	No malformed record may reach the backend or clear its picture. */

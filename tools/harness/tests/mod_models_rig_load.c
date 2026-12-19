@@ -37,6 +37,8 @@ static struct
 static long rig_file = 1;
 static int reads, warnings;
 static unsigned long memory_left;
+/* the springs' state (vulkan-mod-skin-stream's per-draw glue) */
+static struct { struct mod_rig_states *rig_states; } mod_models_globals;
 
 static long mods_tag_file_find(long tag_index, char const *extension)
 {

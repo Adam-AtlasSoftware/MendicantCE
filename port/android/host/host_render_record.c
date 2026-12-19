@@ -480,6 +480,14 @@ static void record_memory(const unsigned char *start, uint32_t type, uint32_t si
 			outside(names->data, names->size);
 		break;
 	}
+	case XGPU_STREAM_MOD_SKIN:
+	{
+		const struct xgpu_stream_mod_skin *skin = (const void *)start;
+
+		if (skin->size)
+			outside(skin->data, skin->size);
+		break;
+	}
 	case XGPU_STREAM_VR_INITIALIZE:
 		outside(((const struct xgpu_stream_reply_record *)start)->reply, sizeof(struct xgpu_stream_vr_info));
 		break;
