@@ -52,6 +52,16 @@ char *tag_get_name(long tag_index);
 int config_boolean(char const *key);
 char *getenv(char const *name);
 
+/* (port/linux/src/map_content_id.c, platform.h) */
+int map_content_id_of_path(char const *path, unsigned char id[32]);
+void map_content_id_cache_file(char const *path);
+int map_content_id_cached(char const *path, unsigned char id[32]);
+int map_content_id_map_path(char const *directory, char const *map_name, int custom_edition, char *path,
+	unsigned long size);
+boolean custom_edition_cache_tags_loaded(void);
+void map_content_id_text(unsigned char const id[32], char text[65]);
+void platform_translate_path(char const *xbox_path, char *host_path, unsigned long host_path_size);
+
 /* the host consumes queued draws before their textures or models change */
 void xgpu_backend_consume(void);
 /* (port/linux/game/menu_pictures_render.c) */
@@ -93,6 +103,9 @@ static struct
 	long bitmap_count;
 	long sound_count;
 	long model_count;
+	/* the map's content id, once it has been asked for (mods_map_content_id) */
+	boolean content_id_known;
+	byte content_id[32];
 } mods_globals;
 
 /* ---------- private code */
@@ -251,6 +264,84 @@ void mods_memory_give(
 	mods_globals.kept_bytes -= MIN(size, mods_globals.kept_bytes);
 
 	return;
+}
+
+/* the host path of the map loaded, where it is the stock map of the maps folder:
+not a Custom Edition map, which a stock map's name (the name its tags load by)
+may be (custom_maps\\bloodgulch, the stock bloodgulch's) */
+static boolean mods_map_file_path(
+	char *path,
+	unsigned long size)
+{
+	char xbox_path[256];
+
+	if (!map_content_id_map_path(cache_files_map_directory(), mods_globals.map_name,
+			custom_edition_cache_tags_loaded(), xbox_path, sizeof(xbox_path)))
+	{
+		return FALSE;
+	}
+	platform_translate_path(xbox_path, path, size);
+
+	return path[0] != 0;
+}
+
+/* the ids kept in the cache's folder, so that the next start has them */
+static void mods_content_id_cache(
+	void)
+{
+	static boolean cache_set;
+	char path[1024];
+
+	if (!cache_set)
+	{
+		platform_translate_path("z:\\map_content_ids.txt", path, sizeof(path));
+		map_content_id_cache_file(path[0] ? path : NULL);
+		cache_set = TRUE;
+	}
+
+	return;
+}
+
+/* the map's file in the maps folder, read once for its id and kept by the
+file's path, size and times (map_content_id.h) */
+boolean mods_map_content_id(
+	byte id[32])
+{
+	if (!mods_globals.map_loaded)
+		return FALSE;
+	if (!mods_globals.content_id_known)
+	{
+		char path[1024];
+
+		mods_content_id_cache();
+		if (!mods_map_file_path(path, sizeof(path)) || !map_content_id_of_path(path, mods_globals.content_id))
+			return FALSE;
+		mods_globals.content_id_known = TRUE;
+	}
+	memcpy(id, mods_globals.content_id, 32);
+
+	return TRUE;
+}
+
+/* the same if it is known already (asked for, or kept from a start before):
+the map's file is never read */
+boolean mods_map_content_id_known(
+	byte id[32])
+{
+	char path[1024];
+
+	if (!mods_globals.map_loaded)
+		return FALSE;
+	if (!mods_globals.content_id_known)
+	{
+		mods_content_id_cache();
+		if (!mods_map_file_path(path, sizeof(path)) || !map_content_id_cached(path, mods_globals.content_id))
+			return FALSE;
+		mods_globals.content_id_known = TRUE;
+	}
+	memcpy(id, mods_globals.content_id, 32);
+
+	return TRUE;
 }
 
 char const *mods_map_name(
@@ -439,6 +530,7 @@ static void mods_let_go(
 	mods_globals.builtins = FALSE;
 	mods_globals.loose_sounds_enabled = FALSE;
 	mods_globals.map_name[0] = 0;
+	mods_globals.content_id_known = FALSE;
 	mods_globals.kept_bytes = 0;
 	mods_globals.string_count = 0;
 	mods_globals.bitmap_count = 0;
@@ -590,6 +682,14 @@ void mods_list(
 	}
 	if (mods_globals.map_loaded)
 	{
+		byte id[32];
+		char text[65];
+
+		if (mods_map_content_id_known(id))
+		{
+			map_content_id_text(id, text);
+			console_printf(FALSE, "mods: %s content id %s", mods_globals.map_name, text);
+		}
 		if (mods_globals.enabled)
 		{
 			console_printf(FALSE, "mods: on %s, %ld string lists, %ld bitmaps, %ld sounds and %ld models are theirs (%lu KB kept)",

@@ -146,12 +146,32 @@ At the console:
 
 | Command | What it does |
 | --- | --- |
-| `mods_list` | Lists the mods in the mods folder in their load order, and which are on, then how many of the map's string lists, bitmaps, sounds and models the mods play. |
+| `mods_list` | Lists the mods in the mods folder in their load order, and which are on, then the map's content id (below), then how many of the map's string lists, bitmaps, sounds and models the mods play. |
 | `mods_reload` | Finds the mods again and reads their files again: a changed file is read again (one that now fails a check leaves what was played before), a new one is played, and the map's tag comes back for a file that is gone. If a sound changed, all sounds stop. It does nothing while `mods_enable false`. |
 | `mods_enable false` | Disables mod packs (loose sounds remain independent) until `mods_enable true` or the next map. |
 
 These commands work in any game, a client's too: they change nothing of the
 game.
+
+### A map's content id
+
+A mod can be made for one version of a map. A map's content id is a
+SHA-256 of what the map holds: the header's version, tag data offset and
+size and scenario type, then the bytes after the 0x800-byte header as the map
+inflates. It is 64 lower-case hexadecimal digits, and the first 8 of them are
+a mod's short id of the map. It names what the map holds, so a recompressed
+copy of a map (at any zlib level, or stored) has the same one, and a map with
+one byte changed has another. The header's checksum, name and build do not
+enter it. Only an Xbox map (cache file version 5) has one, and a Custom
+Edition map does not, even when its name is a stock map's.
+
+The game reads a map's file for its id only when something asks for it (a
+mod's map sidecar, below), which takes 0.1 to 1.5 s for a stock map, and keeps
+the id by the file's path, size, modification time and change time, to the
+nanosecond, in `map_content_ids.txt` in the cache folder (a line each, with
+its own checksum), so that the next start does not read the map again.
+`mods_list` prints the loaded map's id if it is known already, and never
+reads the map. `port/linux/src/map_content_id.c` has it.
 
 ### Getting a mod onto each platform
 

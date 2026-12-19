@@ -115,6 +115,13 @@ void mods_memory_give(unsigned long size);
 unsigned long mods_memory_left(void);
 /* the map loaded's name ("a10"), and whether its tags are loaded */
 char const *mods_map_name(void);
+/* the map loaded's content id (map_content_id.h: the SHA-256 of its inflated
+body), read from its file in the maps folder the first time it is asked for;
+FALSE if there is none (a map that is not a file there, or a Custom
+Edition map, whose name may be a stock map's) */
+boolean mods_map_content_id(byte id[32]);
+/* the same if it is known already: the map is not read for it */
+boolean mods_map_content_id_known(byte id[32]);
 boolean mods_map_loaded(void);
 /* how many of the map's bitmaps the mods play (xbox_texture_cache.c) */
 long mods_bitmap_count(void);
