@@ -461,9 +461,14 @@ mods/
 
 The game's code is `port/linux/game/mod_rigs.c`. A rig is read and checked
 as its model is made or read again, and its memory counts against the mods'
-memory; the helpers are worked out for each draw once the renderers
-skin to them (the Vulkan renderer's helper-bone skinning). Until then a
-model's vertices are skinned to its own nodes, two a vertex, as before.
+memory. Each draw of a model with a rig and a skin works out its bones
+from its nodes as that draw poses them, kept beside the draw for the frame
+(found by the node matrices its skinning holds, a queued draw's copy of
+them too), and sends them to the renderer (`xgpu_stream.h`'s `MOD_SKIN`
+records: the palette with each draw, each part's joints once), which skins
+its parts to them (below). A rig without a skin is read and checked, but
+no draw is skinned by it. A draw of any other model costs nothing more: the
+renderer's stream is the same bytes.
 
 ### Skins
 
@@ -491,12 +496,25 @@ or goes, or when the rig's count of bones changes.
 mods: 1 of the models with their skins, 0 skins left out
 ```
 
-The game's code is `port/linux/game/mod_skins.c`. The CPU's skinning of a
-part's vertices, the reference a renderer's skinning is checked against, is
-the tests' alone (`tools/harness/tests/mod_skin_reference.h`). The
-renderers draw a skinned part to its four joints from the Vulkan
-renderer's helper-bone skinning on; until then the skin is read and
-checked, and nothing is drawn differently.
+The game's code is `port/linux/game/mod_skins.c`; the CPU's skinning of a
+part's vertices, the reference a renderer's skinning is checked against,
+is the tests' alone (`tools/harness/tests/mod_skin_reference.h`). The
+Vulkan renderer draws each part of a model with a skin to its four joints:
+each frame, for each pose its draws have, the part's vertices are skinned
+on the GPU (`port/linux/vulkan/lt/mod_skin.comp`,
+`xgpu_vulkan_mod_skin.c`; a compute dispatch of one invocation a vertex,
+before the frame's draws), and its draws (the window's, a reflection's, a
+shadow's, the transparent queue's) draw the skinned vertices. With the
+motion on (`display.temporal_aa`, the ray-traced lighting's guides), the
+object's draw is skinned a second time by its bones of the frame before,
+and its motion is where its vertices were then, as a model's by its nodes
+is; a draw with no frame before (the object's first, a teleport, a
+reflection's, the transparent queue's) moves with the camera alone, as
+any model's does. A frame whose skinning finds no room in the renderer's
+memory draws those parts by their nodes, and says so once in the log
+(`HALO_VULKAN_MOD_SKIN_RING=<bytes>` makes that memory smaller, to check
+it). The Metal renderer draws the model by its nodes, two a vertex, as its
+tag file has them; so does the ray-traced lighting's scene, for now.
 
 ### Shaders
 

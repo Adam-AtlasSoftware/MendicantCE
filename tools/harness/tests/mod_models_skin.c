@@ -36,6 +36,8 @@ struct mod_model
 	short skin_bones;
 	unsigned long rig_bytes;
 	unsigned long skin_bytes;
+	byte *skin_sent;
+	unsigned long skin_sent_serial;
 };
 struct mod_model_override { struct mod_model *model; };
 
@@ -51,7 +53,31 @@ static struct
 static long skin_file = 1;
 static int reads, warnings;
 static struct mod_model_override test_override;
-static struct { struct mod_model *models; } mod_models_globals;
+struct rig_palette { struct mod_model *model; };
+static struct
+{
+	struct mod_model *models;
+	struct rig_palette *rig_palettes;
+	long rig_palette_count;
+	struct mod_model *rig_model;
+	unsigned long rig_part_sent;
+} mod_models_globals;
+/* the renderer's MOD_SKIN records sent (kind, part's joints' key, count),
+and the times what it was sent was forgotten */
+#define XGPU_STREAM_MOD_SKIN_PART 0u
+static char sent[256];
+static unsigned long sent_serial = 1;
+static int xgpu_backend_mod_skin(unsigned long kind, unsigned long key, const void *data, unsigned long count,
+	long segment, unsigned long offset)
+{
+	size_t length = strlen(sent);
+
+	(void)segment, (void)offset;
+	snprintf(sent + length, sizeof(sent) - length, "%lu %s %lu%s;", kind, key ? "part" : "none", count,
+		data ? "" : " (no data)");
+	return TRUE;
+}
+static unsigned long xgpu_backend_sent_serial(void) { return sent_serial; }
 static unsigned long memory_left = 1UL << 30;
 static boolean mods_memory_take(unsigned long size)
 {
@@ -128,6 +154,12 @@ static void setup(void)
 	files[2].mod = "other";
 	skin_file = 1;
 	reads = warnings = 0;
+	sent[0] = 0;
+	sent_serial = 1;
+	mod_models_globals.rig_palettes = NULL;
+	mod_models_globals.rig_palette_count = 0;
+	mod_models_globals.rig_model = NULL;
+	mod_models_globals.rig_part_sent = 0;
 }
 
 int main(int argc, char **argv)
@@ -195,6 +227,37 @@ int main(int argc, char **argv)
 		memory_left = 10;
 		model_skin_update(&made, &refused);
 		CHECK(!made.skin && refused && memory_left == 10, "a skin past the mods' memory left out");
+	}
+	else if (!strcmp(name, "forget"))
+	{
+		static struct rig_palette palette;
+
+		/* its second part's joints sent, the model's draws begun */
+		model_skin_update(&made, &refused);
+		CHECK(made.skin && !refused, "taken");
+		made.skin_sent = calloc(2, 1);
+		made.skin_sent[1] = TRUE;
+		made.skin_sent_serial = 1;
+		mod_models_globals.rig_model = &made;
+		mod_models_globals.rig_part_sent = 77;
+		palette.model = &made;
+		mod_models_globals.rig_palettes = &palette;
+		mod_models_globals.rig_palette_count = 1;
+		/* its file changed: the part sent let go, the rest forgotten */
+		files[1].stamp = 2;
+		model_skin_update(&made, &refused);
+		CHECK(made.skin && !strcmp(sent, "0 part 0 (no data);"), "the part sent let go: %s", sent);
+		CHECK(!made.skin_sent, "what was sent forgotten");
+		CHECK(!mod_models_globals.rig_model && !mod_models_globals.rig_part_sent && !palette.model,
+			"its draws no longer of it");
+		/* sent before the renderer's stream began again: nothing to let go */
+		sent[0] = 0;
+		made.skin_sent = calloc(2, 1);
+		made.skin_sent[0] = TRUE;
+		sent_serial = 2;
+		skin_file = NONE;
+		model_skin_update(&made, &refused);
+		CHECK(!made.skin && !sent[0] && !made.skin_sent, "nothing the renderer keeps: %s", sent);
 	}
 	else if (!strcmp(name, "other_mod"))
 	{

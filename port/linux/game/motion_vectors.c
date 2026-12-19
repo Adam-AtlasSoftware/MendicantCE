@@ -638,6 +638,17 @@ void motion_vectors_model_nodes_packed(real_matrix4x3 const *nodes, short count,
 	motion_vectors.drawing_nodes = nodes;
 }
 
+boolean motion_vectors_skinning_drawn(real_matrix4x3 const *nodes, boolean *history)
+{
+	struct motion_object *entry = motion_vectors.drawing;
+
+	*history = FALSE;
+	if (!motion_vectors.active || !entry || !nodes || nodes != motion_vectors.drawing_nodes)
+		return FALSE;
+	*history = entry->history;
+	return TRUE;
+}
+
 void motion_vectors_skinning(real_matrix4x3 const *nodes, unsigned char const *palette, short count,
 	short palette_most)
 {

@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, ROOT, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["taken", "refused", "memory", "other_mod"]
+CASES = ["taken", "refused", "memory", "other_mod", "springs"]
 CONTROLS = {
     # an unchanged rig left out counted as taken
     "unchanged-taken": (("\t\t*refused = made->rig == NULL;\n\t\treturn;", "\t\treturn;"), "refused"),
@@ -29,6 +29,9 @@ CONTROLS = {
     "memory-kept": (("\tmods_memory_give(made->rig_bytes);\n", ""), "taken"),
     # read again every time
     "always-read": (("made->rig_stamp[1] == stamp[1] &&", "made->rig_stamp[1] == stamp[1] + 1 &&"), "taken"),
+    # its objects' springs kept as it is read again
+    "springs-kept": (("\tif (mod_models_globals.rig_states)\n\t\tmod_rig_states_forget(mod_models_globals.rig_states, "
+                      "(unsigned long)made->tag_index);\n", ""), "springs"),
 }
 
 

@@ -88,6 +88,7 @@ symbols in this file:
 #include "rasterizer/rasterizer_transparent_geometry.h"
 #include "model_detail.h" /* port: port/linux/game/model_detail.c */
 #include "motion_vectors.h" /* port: port/linux/game/motion_vectors.c */
+#include "mods.h" /* port: port/linux/game/mods.c */
 
 /* ---------- constants */
 
@@ -1392,6 +1393,8 @@ void render_model(
 	{
 		real_matrix4x3 relative_node_matrices[MAXIMUM_NODES_PER_MODEL];
 		struct rasterizer_model_begin_parameters model_parameters;
+		/* port: a mod's model with a rig posed (port/linux/game/mod_models.c) */
+		boolean rigged;
 		short geometry_detail_level_index;
 		short node_index;
 		/* port: how many regions the permutations passed in hold (an
@@ -1450,6 +1453,12 @@ void render_model(
 		these, the object's named with node_matrices (port/linux/game/
 		motion_vectors.c) */
 		motion_vectors_model_relative(node_matrices, relative_node_matrices);
+		/* port: a mod's model with a rig: its bones' skin matrices, its
+		helpers' worked out from the nodes as drawn, kept beside the draw by
+		its node matrices (port/linux/game/mod_models.c's
+		mod_models_rig_palette); nothing for any other model */
+		rigged = node_matrices &&
+			mod_models_rig_pose(model_index, relative_node_matrices, node_count, unique_identifier, function_values);
 
 		geometry_detail_level_index = NUMBER_OF_DETAIL_LEVELS_PER_MODEL-1;
 		while (geometry_detail_level_index>0 &&
@@ -1688,6 +1697,10 @@ void render_model(
 		{
 			rasterizer_model_end();
 		}
+		/* port: (its rig's palette no longer the draw's: the node matrices
+		go with this frame of the stack) */
+		if (rigged)
+			mod_models_rig_drawn(relative_node_matrices);
 	}
 
 	rasterizer_model_cortana_hack = FALSE;

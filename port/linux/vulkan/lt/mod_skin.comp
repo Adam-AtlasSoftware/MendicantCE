@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// A mod's model's part skinned to its rig's bones for its draws (xgpu_vulkan_mod_skin.c): one invocation a vertex,
+// 64 a group, its arithmetic lt/mod_skin.glsl's (port/linux/game/mod_skins.c's mod_skin_vertices). Recorded in the
+// early commands, before the draws of the submission, which read its output as their vertices.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// the part's vertices, then their joints (lt/mod_skin.glsl)
+layout(set = 0, binding = 0, std430) readonly buffer Part
+{
+    uint words[];
+} part;
+
+// the palettes of the submission's draws (12 words a bone)
+layout(set = 0, binding = 1, std430) readonly buffer Palettes
+{
+    uint words[];
+} palettes;
+
+// the skinned vertices of the submission's draws (eight words a vertex)
+layout(set = 0, binding = 2, std430) writeonly buffer Skinned
+{
+    uint words[];
+} skinned;
+
+// the part's vertices, the palette's bones, and where the palette and the output begin (words)
+layout(push_constant) uniform Job
+{
+    uint count;
+    uint bones;
+    uint palette_at;
+    uint out_at;
+} job;
+
+#define MOD_SKIN_PART(i) part.words[i]
+#define MOD_SKIN_PALETTE(i) uintBitsToFloat(palettes.words[job.palette_at + (i)])
+#define MOD_SKIN_OUT(i) skinned.words[job.out_at + (i)]
+#define MOD_SKIN_FLOAT(x) float(x)
+#define MOD_SKIN_INT(x) int(x)
+#define MOD_SKIN_UINT(x) uint(x)
+#include "mod_skin.glsl"
+
+void main()
+{
+    uint vertex = gl_GlobalInvocationID.x;
+
+    if (vertex < job.count)
+        mod_skin_vertex(vertex, job.count, job.bones);
+}

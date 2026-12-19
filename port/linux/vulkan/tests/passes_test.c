@@ -131,6 +131,11 @@ int xgpu_vulkan_rt_skin_shader(uint32_t **words, uint32_t *count)
 	return 0;
 }
 
+/* a mod's model's parts' skinning (xgpu_vulkan_mod_skin.c): none made here */
+void xgpu_vulkan_mod_skin_destroy(void)
+{
+}
+
 /* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): not made over the fake
 device */
 int xgpu_vulkan_fsr_create(const struct xgpu_vulkan_fsr_device *device)

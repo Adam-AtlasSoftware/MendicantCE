@@ -50,6 +50,7 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan_fsr4.h"
 #include "xgpu_vulkan_gpu.h"
 #include "xgpu_vulkan_galaxy.h"
+#include "xgpu_vulkan_mod_skin.h"
 #include "xgpu_vulkan_kernel_times.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_pacing.h"
@@ -17995,6 +17996,7 @@ void xgpu_vulkan_initialize_undo(void)
 			vk.reflex_lock_init = 0;
 		}
 		xgpu_vulkan_pacing_stop();
+		xgpu_vulkan_mod_skin_destroy();
 		xgpu_vulkan_rt_destroy();
 		xgpu_vulkan_fsr_destroy();
 		xgpu_vulkan_galaxy_destroy();

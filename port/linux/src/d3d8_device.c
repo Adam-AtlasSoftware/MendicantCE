@@ -9010,6 +9010,27 @@ static BOOL mirror_range(unsigned long address, unsigned long size, long *segmen
 	return TRUE;
 }
 
+/* (port/linux/game/mod_models.c) where a vertex buffer's first vertex is
+in the mirror, size bytes of them: its segment and the offset in it, as a
+draw's vertex stream from it names them (setup_streams); FALSE if the
+mirror cannot hold them (outside its window, or across two segments) */
+BOOL d3d8_vertex_buffer_place(const void *buffer, unsigned long size, long *segment, unsigned long *offset)
+{
+	const D3DVertexBuffer *vertices = (const D3DVertexBuffer *)buffer;
+	unsigned long address, start;
+
+	if (!vertices || !vertices->Data || !size)
+		return FALSE;
+	address = (unsigned long)PLATFORM_PHYSICAL_TO_VIRTUAL(vertices->Data);
+	start = address - PLATFORM_CONTIGUOUS_BASE;
+	if (address < PLATFORM_CONTIGUOUS_BASE || start + size > PLATFORM_CONTIGUOUS_SIZE ||
+		start / MIRROR_SEGMENT_SIZE != (start + size - 1) / MIRROR_SEGMENT_SIZE)
+		return FALSE;
+	*segment = (long)(start / MIRROR_SEGMENT_SIZE);
+	*offset = start - (unsigned long)*segment * MIRROR_SEGMENT_SIZE;
+	return TRUE;
+}
+
 /* the smallest and largest index of an index range the mirror holds: the
 same ranges are drawn frame after frame */
 #define INDEX_RANGE_SLOTS 4096

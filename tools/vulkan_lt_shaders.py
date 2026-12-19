@@ -18,6 +18,8 @@ The alpha-tested triangles' opacity micromaps (xgpu_vulkan_rt.c): lt/omm.comp an
 compute kernels.
 The ray-traced scene's instances written on the GPU (xgpu_vulkan_rt.c): lt/instances.comp, a compute kernel.
 The emitters' list (xgpu_vulkan_rt.c's rt_emitters_gpu_make; lt2's bake): lt/emitters.comp, a compute kernel.
+A mod's model's parts skinned to its rig's bones (xgpu_vulkan_mod_skin.c): lt/mod_skin.comp, a compute kernel, whatever
+the lighting.
 """
 
 from __future__ import annotations
@@ -67,7 +69,9 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
            # (the emitters' list: xgpu_vulkan_rt.c's rt_emitters_gpu_make)
            ("lt_emitters_spirv", "emitters.comp", []),
            # (GPU bone interpolation for skinned meshes: xgpu_vulkan_rt.c's rt_skin)
-           ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", [])]
+           ("lt_rt_bone_interp_spirv", "rt_bone_interp.comp", []),
+           # (a mod's model's parts skinned to its rig's bones: xgpu_vulkan_mod_skin.c)
+           ("lt_mod_skin_spirv", "mod_skin.comp", [])]
 # (the new lighting pipeline's kernels, lt2 (xgpu_vulkan_lt2.h, docs/lt2.md): every lt/lt2_*.frag, .comp and .vert, found
 # by name so that a lane adds a kernel without editing this list; built in as lt2_kernels[], which
 # xgpu_vulkan_lt2_kernel looks up by its source's name)

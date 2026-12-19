@@ -128,6 +128,7 @@ symbols in this file:
 #include "mod_materials.h" /* port: port/linux/game/mod_materials.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting */
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
+#include "mods.h" /* port: port/linux/game/mod_models.c's rig palettes */
 
 /* (GOAT H1: rt_export.c's, when it is linked) */
 extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
@@ -2803,6 +2804,10 @@ struct transparent_geometry_group *_rasterizer_model_transparent_geometry_submit
 								local_parameters->skinning.node_matrices,
 								local_parameters->skinning.node_matrix_count*
 									sizeof(real_matrix4x3));
+						/* port: and a mod's model's rig's palette with
+						them (port/linux/game/mod_models.c) */
+						mod_models_rig_copied(local_parameters->skinning.node_matrices,
+							transparent_geometry_cached_node_matrices, FALSE);
 						transparent_geometry_cached_node_matrix_count =
 							local_parameters->skinning.node_matrix_count;
 						transparent_geometry_cached_lighting =

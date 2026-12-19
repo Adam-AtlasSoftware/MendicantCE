@@ -76,6 +76,11 @@ nodes, each the palette's (NULL: in order; past palette_most the last):
 their previous frame's beside them */
 void motion_vectors_skinning(real_matrix4x3 const *nodes, unsigned char const *palette, short count,
 	short palette_most);
+/* rasterizer_set_model_skinning, after motion_vectors_skinning: whether
+the nodes just set are the object's drawn now, whose motion is kept (TRUE),
+and whether it has the frame before's (*history: else it moves with the
+camera alone) */
+boolean motion_vectors_skinning_drawn(real_matrix4x3 const *nodes, boolean *history);
 /* render_view, once its opaque surfaces are drawn and before its
 transparent ones (particles, effects, glass, water, lens flares): the
 window's colour kept for display.temporal_aa "fsr"'s reactive mask, which is

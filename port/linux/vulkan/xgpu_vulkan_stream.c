@@ -66,6 +66,7 @@ its swapchain.
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_mod_skin.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_dev.h"
@@ -277,6 +278,9 @@ struct stream_pipeline
 	/* the inputs its vertex shader reads */
 	uint16_t inputs;
 	struct variant variant;
+	/* a mod's model's skinned part's motion variant (mod_skin_entry): the
+	location of its input of its positions of the frame before (0 none) */
+	uint8_t previous_position;
 	/* its pixel shader is a VR effect's (XGPU_SPIRV_EFFECT_*: it samples
 	the scene's depth and the bitmap's thickness) */
 	uint8_t effect;
@@ -317,6 +321,9 @@ range it was copied to, for the submission uploaded) */
 struct vertex_source
 {
 	struct xgpu_vulkan_buffer *segment;
+	/* (the mirror's segment's number, -1 none: a mod's model's skinned
+	part's draws are found by it, xgpu_vulkan_mod_skin.h) */
+	int32_t mirror;
 	uint32_t offset;
 	const void *data;
 	uint32_t bytes;
@@ -492,6 +499,12 @@ static struct
 	/* (the ray-traced lighting: a world pipeline's or a twin's draw made and waited for
 	now, not drawn apart: draw_input, prepass_draw) */
 	int world_now, wait_world;
+	/* (a mod's model's skinned part drawn: its vertex stream 0 skinned,
+	draw_input; its node 0's registers, this frame's and the frame
+	before's, as they were before it; its motion variant being made) */
+	int mod_skin_drawing;
+	float mod_skin_nodes[2][3][4];
+	int mod_skin_making;
 	/* the depth targets' copies made for the draws that sample them
 	(target_depth_sampled), for the statistics */
 	uint32_t depth_copies;
@@ -957,6 +970,22 @@ static struct
 	int resolve_lt2_failed;
 	VkSampler sampler;
 } motion;
+
+/* a mod's model's skinned part's draws with their motion (display.temporal_aa,
+the ray-traced lighting's twins' guides, the material pass): each
+pipeline's variant whose program runs again from the part's positions of
+the frame before, an input of its own (xgpu_spirv_options'
+motion_previous_position), by the pipeline it is of and its definition
+(the least recently drawn made again for another) */
+#define MOD_SKIN_ENTRIES 64
+static struct
+{
+	const struct stream_pipeline *base[MOD_SKIN_ENTRIES];
+	struct xgpu_stream_pipeline_define definitions[MOD_SKIN_ENTRIES];
+	struct stream_pipeline entries[MOD_SKIN_ENTRIES];
+	uint64_t used[MOD_SKIN_ENTRIES], clock;
+	int said;
+} mod_skin_motion;
 
 static double preparation_start(void)
 {
@@ -3070,10 +3099,25 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 			"on (blend %u, lights %u)", (unsigned)(hash >> 32), (unsigned)hash, light_stage,
 			(unsigned)definition->key.blend, (unsigned)pixel.dynamic_lights);
 	entry->inputs = (uint16_t)xgpu_spirv_vertex_inputs(program, lighting);
+	/* (a mod's model's skinned part's motion variant: its positions of the
+	frame before at the last location its program leaves free) */
+	entry->previous_position = 0;
+	if (stream.mod_skin_making && options.motion && !options.multiview)
+	{
+		int location;
+
+		for (location = 15; location > 0 && !entry->previous_position; location--)
+		{
+			if (!(entry->inputs & (1u << location)))
+				entry->previous_position = (uint8_t)location;
+		}
+	}
+	options.motion_previous_position = entry->previous_position;
 	if (xgpu_spirv_vertex_shader(program, packed, integers, lighting, &options, &module))
 	{
 		snprintf(name, sizeof(name), "vs%08x%08x_%lx_%lx_%u_view%u_fovea%u%s", (unsigned)(hash >> 32), (unsigned)hash,
-			packed, integers, key->lighting, key->views, variant->foveated, options.motion ? "_motion" : "");
+			packed, integers, key->lighting, key->views, variant->foveated, options.motion_previous_position ?
+			"_motion_skin" : options.motion ? "_motion" : "");
 		shader_dump(name, &module);
 		entry->vertex_shader = xgpu_vulkan_shader(module.words, module.count);
 		free(module.words);
@@ -3828,13 +3872,16 @@ static void stream_set_vertices(void *context, const struct host_render_vertex_i
 		struct vertex_source *to = &stream.streams[index];
 
 		memset(to, 0, sizeof(*to));
+		to->mirror = -1;
 		if (!(input->present & (1u << index)))
 			continue;
 		stream.strides[index] = (uint16_t)source->stride;
 		if (source->segment >= 0)
 		{
 			to->segment = segment_buffer(source->segment);
+			to->mirror = source->segment;
 			to->offset = source->offset;
+			to->bytes = source->bytes;
 		}
 		else
 		{
@@ -4218,17 +4265,46 @@ static int world_waited(void)
 
 static void decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline);
 
+/* a mod's model's skinned part's motion variant of the pipeline `base`, of
+the definition drawn now (mod_skin_motion) */
+static struct stream_pipeline *mod_skin_entry(const struct stream_pipeline *base)
+{
+	uint32_t index, oldest = 0;
+
+	mod_skin_motion.clock++;
+	for (index = 0; index < MOD_SKIN_ENTRIES; index++)
+	{
+		if (mod_skin_motion.base[index] == base &&
+			!memcmp(&mod_skin_motion.definitions[index], stream.definition, sizeof(*stream.definition)))
+		{
+			mod_skin_motion.used[index] = mod_skin_motion.clock;
+			return &mod_skin_motion.entries[index];
+		}
+		if (mod_skin_motion.used[index] < mod_skin_motion.used[oldest])
+			oldest = index;
+	}
+	mod_skin_motion.base[oldest] = base;
+	mod_skin_motion.definitions[oldest] = *stream.definition;
+	mod_skin_motion.used[oldest] = mod_skin_motion.clock;
+	memset(&mod_skin_motion.entries[oldest], 0, sizeof(mod_skin_motion.entries[oldest]));
+	return &mod_skin_motion.entries[oldest];
+}
+
+/* a mod's model's skinned part's draw left to its nodes from here on (its
+vertices could not be skinned): node 0's registers as they were */
+static void mod_skin_by_nodes(void);
+
 static int draw_pipeline(const struct draw_input *input, int apart)
 {
 	struct xgpu_vulkan_pipeline_description pipeline = stream.pipeline;
 	struct xgpu_vulkan_draw draw;
 	struct xgpu_vulkan_texture effect_draw_textures[XGPU_VULKAN_TEXTURES];
-	struct xgpu_vulkan_range previous_range;
+	struct xgpu_vulkan_range previous_range, skin_previous_range;
 	struct stream_pipeline *entry;
 	struct variant variant;
 	struct xgpu_vulkan_dynamic_state split_dynamic;
-	uint32_t index, attempt;
-	int motion_drawn, motion_writes, sky_planet, previous_constants, made, split, first_person;
+	uint32_t index, attempt, skin_binding;
+	int motion_drawn, motion_writes, sky_planet, previous_constants, made, split, first_person, skin_previous;
 	double traced;
 
 	if (!stream.pipeline_id || !stream.definition || !input->count)
@@ -4277,13 +4353,40 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		memset(entry, 0, sizeof(*entry));
 	}
 	motion.making = motion_writes;
+	/* (a writer's, or a twin's writing its motion into the guides: the
+	frame before's registers too) */
+	previous_constants = motion_writes || (prepass.drawing && prepass.motion_drawing) || material.drawing;
+	/* (a mod's model's skinned part's, with its motion: its variant that
+	runs again from its positions of the frame before, where its position
+	is its vertex stream 0's first three floats; made now. One that cannot
+	be: the draw moves with the camera alone, said once) */
+	skin_previous = stream.mod_skin_drawing && previous_constants &&
+		input->attributes[0].format == VK_FORMAT_R32G32B32_SFLOAT && input->attributes[0].binding == 0 &&
+		input->attributes[0].offset == 0;
+	if (skin_previous)
+	{
+		struct stream_pipeline *base = entry;
+		int prepass_making = prepass.motion_making;
+
+		entry = mod_skin_entry(base);
+		stream.mod_skin_making = 1;
+		prepass.motion_making = prepass.drawing != NULL;
+		skin_previous = pipeline_shaders(entry, stream.definition, &variant) && entry->previous_position;
+		stream.mod_skin_making = 0;
+		prepass.motion_making = prepass_making;
+		if (!skin_previous)
+		{
+			if (!mod_skin_motion.said)
+				host_logf(HOST_LOG_WARN, "vulkan: a mod's model's skinned part's motion variant cannot be made: it "
+					"moves with the camera alone");
+			mod_skin_motion.said = 1;
+			entry = base;
+		}
+	}
 	made = pipeline_shaders(entry, stream.definition, &variant);
 	motion.making = 0;
 	if (!made)
 		return 1;
-	/* (a writer's, or a twin's writing its motion into the guides: the
-	frame before's registers too) */
-	previous_constants = motion_writes || (prepass.drawing && prepass.motion_drawing) || material.drawing;
 	/* (the material pass's: lt/material_draw.frag for its pixels; F8 #8 sky planets: lt/sky_planet.frag) */
 	if (material.drawing)
 		entry->pixel_shader = material.fragment_drawn;
@@ -4322,6 +4425,25 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	{
 		if ((draw.bindings & (1u << index)) && !(input->present & (1u << index)))
 			return 1;
+	}
+	/* (a mod's model's skinned part's positions of the frame before: the
+	first binding it leaves free, three floats a vertex as its vertex
+	stream 0's) */
+	skin_binding = 0;
+	if (skin_previous)
+	{
+		for (index = 1; index < 16 && !skin_binding; index++)
+		{
+			if (!(draw.bindings & (1u << index)))
+				skin_binding = index;
+		}
+		if (!skin_binding)
+			return 1;
+		pipeline.attributes[entry->previous_position].format = VK_FORMAT_R32G32B32_SFLOAT;
+		pipeline.attributes[entry->previous_position].binding = (uint8_t)skin_binding;
+		pipeline.attributes[entry->previous_position].offset = 0;
+		pipeline.strides[skin_binding] = input->strides[0];
+		draw.bindings |= 1u << skin_binding;
 	}
 	pipeline.view_mask = stream.views > 1 ? (uint8_t)((1u << stream.views) - 1) : 0;
 	if (target_image(stream.color))
@@ -4548,6 +4670,7 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	for (attempt = 0; attempt < 3; attempt++)
 	{
 		uint64_t serial;
+		int skin_fell = 0;
 
 		traced = preparation_start();
 		textures_bind();
@@ -4570,11 +4693,36 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		traced = preparation_start();
 		for (index = 0; index < 16; index++)
 		{
+			/* (a mod's model's skinned part's: its vertices skinned, now and
+			by the frame before's palette; where they cannot be (a ring with
+			no room, the submission begun again since draw_input skinned
+			them), the draw by its nodes from here on, its registers set
+			again) */
+			if (!index && stream.mod_skin_drawing && (draw.bindings & 1u))
+			{
+				if (xgpu_vulkan_mod_skin_range(xgpu_vulkan_buffer_contents(input->sources[0].segment),
+					MIRROR_SEGMENT_SIZE, &draw.vertices[0], &skin_previous_range))
+					continue;
+				mod_skin_by_nodes();
+				skin_fell = 1;
+			}
+			if (skin_binding && index == skin_binding)
+				continue;
 			if ((draw.bindings & (1u << index)) && !source_range(&input->sources[index], &draw.vertices[index]))
 			{
 				preparation_end(2, traced);
 				return 1;
 			}
+		}
+		/* (its positions of the frame before: by its nodes, its vertex
+		stream 0's own, the program run again on the registers of the frame
+		before as any draw's) */
+		if (skin_binding)
+			draw.vertices[skin_binding] = stream.mod_skin_drawing ? skin_previous_range : draw.vertices[0];
+		if (skin_fell && !uniforms_update(entry, !previous_constants))
+		{
+			preparation_end(2, traced);
+			continue;
 		}
 		if (draw.bindings & (1u << XGPU_VULKAN_BINDING_CONSTANT))
 		{
@@ -5425,9 +5573,74 @@ static void draw_walk(const struct draw_input *input);
 static void sky_capture(const struct draw_input *input);
 static void decal_run_end(void);
 
+/* registers written as a record would write them (count of them, at
+most 3, from first) */
+static void constants_poke(uint32_t first, const float (*values)[4], uint32_t count)
+{
+	float storage[4 + 3 * 4];
+	struct xgpu_stream_constants *record = (struct xgpu_stream_constants *)(void *)storage;
+
+	record->header = 0;
+	record->first = first;
+	record->count = count;
+	memcpy(record->values, values, (size_t)count * sizeof(record->values[0]));
+	stream_set_constants(NULL, record);
+}
+
+static void draw_input(const struct draw_input *input);
+
+/* a mod's model's skinned part's draw (xgpu_vulkan_mod_skin.h): its vertex
+stream 0 its vertices skinned to the rig's bones, in the world, so node 0
+none (the identity, this frame's and the frame before's), as it was after */
+static void mod_skin_draw(const struct draw_input *input)
+{
+	static const float none[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+	const uint32_t node = XGPU_VERTEX_CONSTANT_BIAS - 36;
+
+	memcpy(stream.mod_skin_nodes[0], stream.constants[node], sizeof(stream.mod_skin_nodes[0]));
+	memcpy(stream.mod_skin_nodes[1], stream.constants[XGPU_STREAM_PREVIOUS_CONSTANTS + node],
+		sizeof(stream.mod_skin_nodes[1]));
+	constants_poke(node, none, 3);
+	constants_poke(XGPU_STREAM_PREVIOUS_CONSTANTS + node, none, 3);
+	stream.mod_skin_drawing = 1;
+	draw_input(input);
+	if (stream.mod_skin_drawing)
+		mod_skin_by_nodes();
+}
+
+static void mod_skin_by_nodes(void)
+{
+	const uint32_t node = XGPU_VERTEX_CONSTANT_BIAS - 36;
+
+	stream.mod_skin_drawing = 0;
+	constants_poke(node, (const float (*)[4])stream.mod_skin_nodes[0], 3);
+	constants_poke(XGPU_STREAM_PREVIOUS_CONSTANTS + node, (const float (*)[4])stream.mod_skin_nodes[1], 3);
+}
+
 static void draw_input(const struct draw_input *input)
 {
 	uint32_t walked;
+
+	/* (a mod's model's part skinned to its rig's bones, xgpu_vulkan_mod_skin.h:
+	nothing for any other draw) */
+	if (!stream.mod_skin_drawing && input->sources == stream.streams && (input->present & 1u) &&
+		xgpu_vulkan_mod_skin_drawn(stream.streams[0].mirror, stream.streams[0].offset, input->strides[0],
+		stream.streams[0].bytes))
+	{
+		struct xgpu_vulkan_range now, before;
+
+		/* (skinned before its passes are drawn, but for a map's
+		preparation, which makes their pipelines alone; where it cannot be,
+		a ring with no room, drawn by its nodes: xgpu_vulkan_mod_skin.c says
+		so once) */
+		if (stream.preparing || (stream.streams[0].segment &&
+			xgpu_vulkan_mod_skin_range(xgpu_vulkan_buffer_contents(stream.streams[0].segment), MIRROR_SEGMENT_SIZE,
+			&now, &before)))
+		{
+			mod_skin_draw(input);
+			return;
+		}
+	}
 
 	/* (lt2's effects: an effect group's bitmap, the stage 0 of its draw,
 	which follows its LT_EFFECTS record; the draw left out for the lane's
@@ -8772,6 +8985,12 @@ static void stream_world_rt_keyframes(void *context, const struct xgpu_stream_wo
 	xgpu_vulkan_rt_keyframes(headers, record->count, trs, record->trs_count);
 }
 
+static void stream_mod_skin(void *context, const struct xgpu_stream_mod_skin *record)
+{
+	(void)context;
+	xgpu_vulkan_mod_skin_record(record, record->size ? host_pointer(record->data) : NULL);
+}
+
 static void stream_photo_mode(void *context, const struct xgpu_stream_photo_mode *record)
 {
 	(void)context;
@@ -11624,6 +11843,7 @@ const struct host_render_backend *xgpu_vulkan_stream_backend(void)
 		backend.world_ao_instances = stream_world_ao_instances;
 		backend.world_rt_keyframes = stream_world_rt_keyframes;
 		backend.photo_mode = stream_photo_mode;
+		backend.mod_skin = stream_mod_skin;
 #ifdef HALO_VR
 		host_vulkan_vr_backend(&backend);
 #endif

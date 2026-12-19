@@ -2120,6 +2120,9 @@ BOOL xgpu_spirv_vertex_shader(const struct xgpu_vertex_program *program, unsigne
 	as the screen's conversion has them; none with views) */
 	BOOL motion = options->motion && !options->multiview;
 	unsigned int motion_current_out = 0, motion_previous_out = 0;
+	/* (a mod's model's skinned part's position of the frame before: its own
+	input, xgpu_spirv_options' motion_previous_position) */
+	unsigned int motion_previous_position = 0;
 	struct vertex_state initial;
 
 	module_begin(&m, EXECUTION_MODEL_VERTEX);
@@ -2172,6 +2175,12 @@ BOOL xgpu_spirv_vertex_shader(const struct xgpu_vertex_program *program, unsigne
 			"xMotionCurrent");
 		motion_previous_out = interface_variable(&m, m.t_v3, STORAGE_OUTPUT, XGPU_SPIRV_LOCATION_MOTION_PREVIOUS,
 			"xMotionPrevious");
+		if (options->motion_previous_position && options->motion_previous_position < XGPU_VERTEX_ATTRIBUTE_COUNT &&
+			!input_variables[options->motion_previous_position])
+		{
+			motion_previous_position = interface_variable(&m, m.t_v4, STORAGE_INPUT,
+				options->motion_previous_position, "xPreviousPosition");
+		}
 	}
 
 	main_id = function_begin(&m);
@@ -2200,6 +2209,8 @@ BOOL xgpu_spirv_vertex_shader(const struct xgpu_vertex_program *program, unsigne
 	state.a0 = constant_int(&m, 0);
 	state.mac = state.ilu = state.zero;
 	initial = state;
+	if (motion_previous_position)
+		initial.inputs[0] = load(&m, m.t_v4, motion_previous_position);
 	/* a structure's vertices are in the world: as they are */
 	if (environment)
 	{

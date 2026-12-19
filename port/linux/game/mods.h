@@ -34,6 +34,7 @@ struct sound_permutation;
 struct bitmap_data;
 struct vertex_buffer;
 struct structure_bsp;
+struct real_matrix4x3;
 struct mod_skin_vertex;
 
 /* ---------- prototypes/PORT_MODS.C (the platform layer's: port_mods.h) */
@@ -220,5 +221,47 @@ short mod_models_part_palette(struct vertex_buffer const *vertex_buffer, byte co
 (<model>.skin, mod_skins.h), by its vertex buffer: its vertices' four joints
 and weights of the rig's bones, and their count; NULL for any other part */
 struct mod_skin_vertex const *mod_models_part_skin(struct vertex_buffer const *vertex_buffer, long *count);
+
+/* (render_model) a mod's model with a rig (<model>.rig.json, mod_rigs.c)
+posed for a draw: its bones' skin matrices (its nodes', then its helpers')
+worked out from its nodes' skin matrices as drawn, `skin_matrices`, for the
+object `object_index` (NONE: none, its springs keep no state) of function
+values A-D `function_values`, and kept for this frame beside the draw, by
+skin_matrices (mod_models_rig_palette); their count, 0 for a model with no
+rig */
+short mod_models_rig_pose(long model_index, struct real_matrix4x3 const *skin_matrices, short node_count,
+	long object_index, real const *function_values);
+/* (render_model) the draw of the skin matrices `skin_matrices` is over:
+its palette is no longer found by them */
+void mod_models_rig_drawn(void const *skin_matrices);
+/* (the renderers' queues) a draw's skin matrices copied to `copy`, of the
+renderer's memory pool (for the window, or the transparent geometry's
+queue), to be drawn later: its palette, if it has one, found by the copy
+too, until that memory is released */
+void mod_models_rig_copied(void const *skin_matrices, void const *copy, boolean for_window);
+/* (rasterizer_memory_pool.c) the renderer's memory pool released: the
+transparent geometry's queue's (or, window_too, the window's as well),
+its copies' palettes no longer found */
+void mod_models_rig_pool_released(boolean window_too);
+/* (the renderers) the palette of this frame's draw whose skinning holds the
+skin matrices `skin_matrices`: 3x4 rows, as the vertex shader's node
+constants (mod_rigs.h), its nodes' then its helpers', and their count; 0 for
+a draw of a model with no rig */
+short mod_models_rig_palette(void const *skin_matrices, float const (**palette)[12]);
+/* (game_state.c) the game state rewritten whole (a checkpoint's revert, a
+game loaded): every rig's springs start again */
+void mod_models_game_state_rewritten(void);
+
+/* (rasterizer_set_model_skinning, after its motion's nodes) a model's
+draw's skinning: the palette of a mod's model with a rig and a skin sent to
+the renderer for its parts' draws that follow (none, once, after one), and,
+where the draw is its object's whose motion is kept with a frame before
+(motion_vectors_skinning_drawn), its object's palette of the frame before;
+nothing for any other model */
+void mod_models_rig_skinning(void const *skin_matrices);
+/* (rasterizer_model_part_skinning) a part's draws begin: its joints sent
+to the renderer (once) and named for its draws, where a palette was sent;
+nothing for any other */
+void mod_models_rig_part(struct vertex_buffer const *vertex_buffer);
 
 #endif

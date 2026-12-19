@@ -150,6 +150,7 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_pixel_shader.h"
 #include "rasterizer_xbox_draw_primitives.h"
 #include "rasterizer_xbox_water.h"
+#include "mods.h" /* port: port/linux/game/mod_models.c's rig palettes */
 
 /* ---------- constants */
 
@@ -576,6 +577,9 @@ void rasterizer_environment_fog_screen_model_submit(
 						model->skinning.node_matrix_count * sizeof(real_matrix4x3));
 				cached_node_matrix_count =
 					model->skinning.node_matrix_count;
+				/* port: and a mod's model's rig's palette with them
+				(port/linux/game/mod_models.c) */
+				mod_models_rig_copied(model->skinning.node_matrices, cached_node_matrices, TRUE);
 				model_parameters_cached = TRUE;
 			}
 			group->node_matrices = cached_node_matrices;

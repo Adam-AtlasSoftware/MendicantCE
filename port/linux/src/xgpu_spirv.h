@@ -298,6 +298,12 @@ struct xgpu_spirv_options
 	program run again on the previous frame's registers, which the
 	constants' block holds after the 192 (384 vec4s then); not with views */
 	BOOL motion;
+	/* ... and, a mod's model's skinned part's (xgpu_vulkan_mod_skin.h),
+	its position of the frame before an input of its own at this location
+	(its vertices skinned by the frame before's palette, x, y, z), in the
+	position's (v0's) place as the program runs again (0 none: v0 itself,
+	as any draw's) */
+	unsigned char motion_previous_position;
 	/* the light-transport pass on (display.ray_traced_lighting, or HALO_LT_E1:
 	port/linux/vulkan/xgpu_vulkan_lt.h): the surfaces add its light, the
 	pre-pass's twins write its guides, and the enhanced dynamic lights take

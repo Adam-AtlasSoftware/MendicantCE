@@ -37,6 +37,8 @@ static struct
 static long rig_file = 1;
 static int reads, warnings;
 static unsigned long memory_left;
+/* the springs' state (vulkan-mod-skin-stream's per-draw glue) */
+static struct { struct mod_rig_states *rig_states; } mod_models_globals;
 
 static long mods_tag_file_find(long tag_index, char const *extension)
 {
@@ -136,6 +138,33 @@ int main(int argc, char **argv)
 		memory_left = 10;
 		model_rig_update(&made, &refused);
 		CHECK(!made.rig && refused && memory_left == 10, "a rig past the mods' memory left out");
+	}
+	else if (!strcmp(name, "springs"))
+	{
+		/* its springs and another model's stepped: as it is read again, its
+		own start again, the other's kept */
+		static float const nodes[2][12] = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1}, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.9f}};
+		struct mod_rig_instance instance;
+
+		model_rig_update(&made, &refused);
+		CHECK(made.rig, "taken");
+		mod_models_globals.rig_states = mod_rig_states_new();
+		memset(&instance, 0, sizeof(instance));
+		instance.game_seconds = 10.0;
+		instance.node_matrices = nodes;
+		instance.node_count = 2;
+		instance.key = (5ULL << 32) | 7ULL;
+		CHECK(mod_rig_step(made.rig, mod_models_globals.rig_states, &instance, NULL, NULL) == MOD_RIG_OK, "stepped");
+		instance.key = (5ULL << 32) | 8ULL;
+		CHECK(mod_rig_step(made.rig, mod_models_globals.rig_states, &instance, NULL, NULL) == MOD_RIG_OK, "stepped");
+		CHECK(mod_rig_states_count(mod_models_globals.rig_states) == 2, "two states");
+		model_rig_update(&made, &refused);
+		CHECK(mod_rig_states_count(mod_models_globals.rig_states) == 2, "unchanged: kept");
+		files[1].stamp = 2;
+		model_rig_update(&made, &refused);
+		CHECK(made.rig && mod_rig_states_count(mod_models_globals.rig_states) == 1, "read again: its own forgotten");
+		mod_rig_states_delete(mod_models_globals.rig_states);
+		mod_models_globals.rig_states = NULL;
 	}
 	else if (!strcmp(name, "other_mod"))
 	{

@@ -138,6 +138,7 @@ void determinism_log_game_state_allocation(char const *name, void const *address
 #include "campaign_score.h" /* port: port/linux/game/campaign_score.c */
 #include "../../port/linux/src/saved_game_writer.h" /* port: a co-op host's saved game's copy */
 #include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
+#include "mods.h" /* port: the rigs' springs (port/linux/game/mod_models.c) */
 
 /* port: riding taken from the settings after every load (bipeds.c) */
 void bipeds_riding_latch(void);
@@ -321,6 +322,9 @@ static void game_state_port_rewritten(
 	/* port: what the renderer keeps of the decals for drawing them
 	(rasterizer_xbox_decals.c) */
 	rasterizer_decals_port_game_state_rewritten();
+	/* port: the springs of the mods' models' rigs (port/linux/game/
+	mod_models.c) */
+	mod_models_game_state_rewritten();
 
 	return;
 }

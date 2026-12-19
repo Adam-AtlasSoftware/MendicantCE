@@ -51,8 +51,10 @@ light-transport pass's light list), which a host of 27 would refuse so. 29:
 COLOR_FILTER, which a host of 28 would not know. 30: LT_LIGHTS' records
 148 bytes (spot_specular_radius), which a host of 29 would read out of
 place. 31: WORLD_AO_WINDOW's block with its owners' lighting points after
-its cells, which a host of 30 would read as a record of another size */
-#define XGPU_STREAM_VERSION 31
+its cells, which a host of 30 would read as a record of another size. 32:
+MOD_SKIN (a mod's model's parts skinned to its rig's bones), which a host of
+31 would refuse as a record it does not know */
+#define XGPU_STREAM_VERSION 32
 #define XGPU_STREAM_LOADING_ART_BYTES (640u * 480u * 4u)
 /* the longest DEV_COMMAND's text */
 #define XGPU_STREAM_DEV_COMMAND_MOST 4096u
@@ -457,6 +459,9 @@ enum
 	/* Path Tracing Photo Mode state (xgpu_stream_photo_mode): emitted once
 	per frame before the window draws (xgpu_backend_photo_mode) */
 	XGPU_STREAM_PHOTO_MODE,
+	/* a mod's model's skinning to its rig's bones (xgpu_backend_mod_skin):
+	a part's vertices' joints, or the next draws' bones' skin matrices */
+	XGPU_STREAM_MOD_SKIN,
 	XGPU_STREAM_RECORD_TYPES,
 };
 /* (BAKE_HOLD's reply: the bake not settled; and of it, whole (made, or its
@@ -2681,6 +2686,59 @@ struct xgpu_stream_world_rt_keyframes
 	uint32_t size;
 	uint32_t pad;
 };
+/* a mod's model's skinning to its rig's bones (XGPU_STREAM_MOD_SKIN,
+port/linux/game/mod_skins.h, mod_rigs.h):
+- PART: a part's vertices' joints (key: the part's, the guest's address of
+  them), at data, count vertices' four joints and weights (12 bytes each:
+  four 16-bit joints, four 8-bit weights summing to 255), sent once; count
+  0: the part's joints let go (its model's skin read again or gone);
+- PALETTE: the bones' skin matrices the model's draws that follow are
+  skinned by (count of them, at most XGPU_STREAM_MOD_SKIN_BONES, 48 bytes
+  each: 3x4 rows, as the vertex shader's node constants); count 0: none;
+- DRAW: the part (key, 0 none) whose vertices the draws that follow draw,
+  of count vertices, until the next DRAW or PALETTE, and where the mirror
+  holds its first vertex (segment, -1 none, and offset), as their vertex
+  streams name it;
+- PREVIOUS: the frame before's palette of the draws that follow, for their
+  motion (display.temporal_aa, the ray-traced lighting's guides), as
+  PALETTE's, of its count of bones, sent after it: the object's palette of
+  the frame before where its motion has a frame before
+  (port/linux/game/motion_vectors.c); without one (a PALETTE resets it) the
+  draws move with the camera alone, as an object of no history does.
+The draws of a part with a palette are the renderer's to skin by it (their
+compressed vertices, to the joints' blended matrices, drawn with node 0 as
+none): those of its vertex stream 0 in the part's vertices, by the mirror;
+a renderer that does not draws them by their nodes, as it does a DRAW's
+part whose key it has no PART of, and a draw whose vertices are not the
+part's (the draws of dynamic vertices). The parts' joints are sent again once
+what the host had is forgotten (xgpu_backend_sent_serial's count changed:
+the stream begun again, xgpu_backend_initialize, or invalidated). */
+#define XGPU_STREAM_MOD_SKIN_PART 0u
+#define XGPU_STREAM_MOD_SKIN_PALETTE 1u
+#define XGPU_STREAM_MOD_SKIN_DRAW 2u
+#define XGPU_STREAM_MOD_SKIN_PREVIOUS 3u
+#define XGPU_STREAM_MOD_SKIN_BONES 1024u
+#define XGPU_STREAM_MOD_SKIN_VERTICES 65535u
+#define XGPU_STREAM_MOD_SKIN_VERTEX_BYTES 12u
+#define XGPU_STREAM_MOD_SKIN_MATRIX_BYTES 48u
+struct xgpu_stream_mod_skin
+{
+	uint32_t header;
+	uint32_t kind;
+	uint32_t key;
+	uint32_t count;
+	uint32_t data, size;
+	int32_t segment;
+	uint32_t offset;
+};
+/* (the guest's: xgpu_stream_encode.c) a MOD_SKIN record: kind, the part's
+key, count elements of data (XGPU_STREAM_MOD_SKIN_VERTEX_BYTES, or
+_MATRIX_BYTES each for PALETTE and PREVIOUS; a DRAW's count is its part's vertices, data NULL, and
+segment and offset its first vertex's place in the mirror, -1 none):
+FALSE if it was not sent (the stream not open, the data not had) */
+int xgpu_backend_mod_skin(unsigned long kind, unsigned long key, const void *data, unsigned long count,
+	long segment, unsigned long offset);
+
 /* Path Tracing Photo Mode state (XGPU_STREAM_PHOTO_MODE, 24 bytes, 8-byte aligned):
 active (1 while in Photo Mode, 0 otherwise), sample_index (0 interactive preview,
 1..N progressive unbiased PT accumulation), bounces (1..4 bounce depth), flags */
@@ -2838,6 +2896,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_trs, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_keyframe_header, 40);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_rt_keyframes, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_photo_mode, 24);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_mod_skin, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);

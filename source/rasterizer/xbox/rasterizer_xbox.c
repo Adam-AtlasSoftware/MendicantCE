@@ -1363,6 +1363,10 @@ void rasterizer_set_model_skinning(
 		motion_vectors_model_nodes(skinning->node_matrices, skinning->node_matrix_count);
 		many_node_matrices = skinning->node_matrices;
 		many_node_matrix_count = skinning->node_matrix_count;
+		/* port: a mod's model with a rig and a skin: its palette (and the
+		frame before's, for its motion) to the renderer for its parts' draws
+		(port/linux/game/mod_models.c) */
+		mod_models_rig_skinning(skinning->node_matrices);
 		return;
 	}
 	many_node_matrices = NULL;
@@ -1380,6 +1384,9 @@ void rasterizer_set_model_skinning(
 	/* port: and the frame before's (motion_vectors.c) */
 	motion_vectors_skinning(skinning->node_matrices, NULL, skinning->node_matrix_count,
 		(short)(skinning->node_matrix_count - 1));
+	/* port: a mod's model with a rig and a skin: its palette (and the
+	frame before's) to the renderer (mod_models.c) */
+	mod_models_rig_skinning(skinning->node_matrices);
 	if (rasterizer_debug_options.statistics_mode)
 		rasterizer_frame_statistics.vertex_shader_skinning_constant_bytes +=
 			skinning->node_matrix_count * sizeof(vsh_constants__nodematrices[0]);
@@ -1396,6 +1403,9 @@ void rasterizer_model_part_skinning(
 	byte const *nodes;
 	short node_count, node_index;
 
+	/* port: a mod's skinned part's joints named for its draws
+	(port/linux/game/mod_models.c) */
+	mod_models_rig_part(vertex_buffer);
 	if (!many_node_matrices)
 		return;
 	node_count = custom_edition_part_palette(vertex_buffer, &nodes);

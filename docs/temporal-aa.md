@@ -21,7 +21,9 @@ uploads are as before.
   - Objects (rigid, skinned, the first-person weapon and arms): each draw that writes depth and blends nothing writes
     its motion as the second color attachment of the objects' pass. The vertex program runs a second time on the
     previous frame's registers (`xgpu_spirv.c`'s `motion`). Those are constants 192 to 383: the game's previous
-    projection and each object's previous nodes (`motion_vectors.c`), else this frame's.
+    projection and each object's previous nodes (`motion_vectors.c`), else this frame's. A mod's model skinned to its
+    rig's helper bones on the GPU (Vulkan, `docs/mods.md`) runs it again from its vertices skinned by its bones of
+    the frame before, an input of its own (`xgpu_spirv_options`' `motion_previous_position`), node 0 the identity.
   - The level, the sky and everything else: a resolve pass reprojects the depth by the camera's change. It keeps an
     object's motion only where the object's depth is still the pixel's.
 - **History.** The previous frame's data is render-only memory in `port/linux/game/motion_vectors.c`, never game state:
