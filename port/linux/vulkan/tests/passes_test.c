@@ -29,7 +29,28 @@ order (but not the lights' block, which the draws' set names, and not the
 lights' cells' upload put aside before a draw that reads them).
 */
 
+#include <time.h>
+/* (the hang tests' clock: the real one, moved on by test_clock_ahead seconds where test_clock_moved, as their fake
+waits pass the time they are given) */
+static int test_clock_moved;
+static double test_clock_ahead;
+static int test_clock_gettime(clockid_t clock, struct timespec *now)
+{
+	int result = clock_gettime(clock, now);
+	double ahead = test_clock_moved && clock == CLOCK_MONOTONIC ? test_clock_ahead : 0.0;
+
+	if (ahead > 0.0)
+	{
+		long long nanoseconds = (long long)now->tv_nsec + (long long)((ahead - (double)(long long)ahead) * 1e9);
+
+		now->tv_sec += (time_t)ahead + (time_t)(nanoseconds / 1000000000ll);
+		now->tv_nsec = (long)(nanoseconds % 1000000000ll);
+	}
+	return result;
+}
+#define clock_gettime test_clock_gettime
 #include "../xgpu_vulkan.c"
+#undef clock_gettime
 #include "../xgpu_vulkan_fault.c"
 #include "../xgpu_vulkan_gpu.c"
 #include "../xgpu_vulkan_post.c"
@@ -333,15 +354,16 @@ int host_pass_times;
 static char logged_lines[LOGGED_LINES][320];
 static unsigned int logged_count;
 static jmp_buf fatal_jump;
-static int fatal_armed, fatals;
+static int fatal_armed, fatals, fatal_thread_ends, log_warnings;
 
 void host_logf(int priority, const char *format, ...)
 {
 	va_list arguments;
 
-	if (priority == HOST_LOG_ERROR)
+	if (priority == HOST_LOG_ERROR || (log_warnings && priority == HOST_LOG_WARN))
 	{
-		capability_errors++;
+		if (priority == HOST_LOG_ERROR)
+			capability_errors++;
 		va_start(arguments, format);
 		vsnprintf(logged_lines[logged_count < LOGGED_LINES ? logged_count : LOGGED_LINES - 1],
 			sizeof(logged_lines[0]), format, arguments);
@@ -358,6 +380,12 @@ void host_fatal(const char *format, ...)
 	{
 		fatals++;
 		longjmp(fatal_jump, 1);
+	}
+	/* (a thread that is not the test's own, as the watcher is: it ends there, as the game does at its end) */
+	if (fatal_thread_ends)
+	{
+		__atomic_add_fetch(&fatals, 1, __ATOMIC_SEQ_CST);
+		pthread_exit(NULL);
 	}
 	abort();
 }
@@ -5470,6 +5498,496 @@ static void device_make_chain_test(void)
 	reset();
 }
 
+/* ---------- the hang watch (serial_wait, serial_wait_step, hang_lost, the watcher, HALO_VULKAN_HANG_SECONDS) */
+
+static int hang_waits, hang_counter_calls, hang_locked_in_report, hang_wait_passes;
+static uint64_t hang_value, hang_step;
+/* (the length of the last wait asked of the driver: written by whichever thread waits) */
+static unsigned long long hang_wait_ns_asked;
+/* (with the clock moved on (test_clock_ahead), the time a wait ends at, if not 0) */
+static double hang_pass_at;
+/* (and over the real clock: the wall time after which a wait passes, if not 0; whether the watcher's flag stood then) */
+static double hang_pass_wall;
+static uint64_t hang_hung_at_pass;
+
+static VkResult VKAPI_CALL hang_wait(VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout)
+{
+	(void)device; (void)info;
+	__atomic_add_fetch(&hang_waits, 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&hang_wait_ns_asked, (unsigned long long)timeout, __ATOMIC_RELAXED);
+	if (test_clock_moved)
+	{
+		/* (the fake clock: the wait takes its time, or ends where the serial passes) */
+		double now = seconds_now(), until = now + (double)timeout * 1e-9;
+
+		if (hang_pass_at > 0.0 && hang_pass_at <= until)
+		{
+			test_clock_ahead += hang_pass_at - now;
+			hang_value = info->pValues[0];
+			return VK_SUCCESS;
+		}
+		test_clock_ahead += until - now;
+		return VK_TIMEOUT;
+	}
+	if (hang_pass_wall > 0.0 && seconds_now() >= hang_pass_wall)
+	{
+		__atomic_store_n(&hang_hung_at_pass, __atomic_load_n(&vk.hang.hung, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
+		__atomic_store_n(&hang_value, info->pValues[0], __ATOMIC_RELAXED);
+		return VK_SUCCESS;
+	}
+	if (__atomic_load_n(&hang_wait_passes, __ATOMIC_ACQUIRE))
+		return VK_SUCCESS;
+	/* (the wait ends by its time, as the driver's: short ones, so that a test is quick) */
+	usleep((useconds_t)(timeout < 2000000ull ? timeout / 1000 : 2000));
+	return VK_TIMEOUT;
+}
+
+static VkResult VKAPI_CALL hang_counter(VkDevice device, VkSemaphore semaphore, uint64_t *value)
+{
+	(void)device; (void)semaphore;
+	__atomic_add_fetch(&hang_counter_calls, 1, __ATOMIC_RELAXED);
+	/* (a report's calls into the driver are made with the state's lock free) */
+	if (pthread_mutex_trylock(&state_lock) == 0)
+		pthread_mutex_unlock(&state_lock);
+	else
+		__atomic_store_n(&hang_locked_in_report, 1, __ATOMIC_RELAXED);
+	*value = __atomic_add_fetch(&hang_value, hang_step, __ATOMIC_RELAXED);
+	return VK_SUCCESS;
+}
+
+/* serial_wait_step's result, or -1000 where it ended the game (host_fatal) */
+static int hang_step_run(double limit, uint64_t serial, uint64_t *progress, double *progressed)
+{
+	VkSemaphoreWaitInfo info;
+	int result;
+
+	memset(&info, 0, sizeof(info));
+	info.pValues = &serial;
+	logged_count = 0;
+	fatals = 0;
+	fatal_armed = 1;
+	if (setjmp(fatal_jump))
+	{
+		fatal_armed = 0;
+		return -1000;
+	}
+	result = (int)serial_wait_step(&info, serial, limit, progress, progressed);
+	fatal_armed = 0;
+	return result;
+}
+
+static void *hang_loser_main(void *flag)
+{
+	device_lost_report();
+	__atomic_store_n((int *)flag, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void hang_completed(uint64_t serial)
+{
+	(void)serial;
+}
+
+static void *hang_slot_work_main(void *flag)
+{
+	(void)slot_work("held");
+	__atomic_store_n((int *)flag, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *hang_markers_main(void *flag)
+{
+	(void)lost_markers_make();
+	__atomic_store_n((int *)flag, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *hang_report_main(void *unused)
+{
+	(void)unused;
+	hang_lost(5, 16.0, 1);
+	return NULL;
+}
+
+static void *hang_render_main(void *unused)
+{
+	(void)unused;
+	serial_wait(5);
+	return NULL;
+}
+
+/* the fake device for the hang tests: submissions 4 to 6 recorded, 3 passed, the GPU finishing nothing */
+static void hang_device(double limit)
+{
+	unsigned int index;
+
+	reset();
+	vkWaitSemaphores = hang_wait;
+	vkGetSemaphoreCounterValue = hang_counter;
+	vk.device = (VkDevice)(uintptr_t)0x20;
+	vk.timeline = (VkSemaphore)(uintptr_t)0x30;
+	vk.serial = 6;
+	vk.completed = 3;
+	vk.recording = 0;
+	hang_value = 3;
+	hang_step = 0;
+	hang_wait_passes = 0;
+	hang_pass_at = 0.0;
+	hang_pass_wall = 0.0;
+	hang_hung_at_pass = 0;
+	for (index = 3; index <= 6; index++)
+		vk.slots[index % SLOTS].serial = index;
+	vk.hang_limit = limit;
+	logged_count = 0;
+	fatals = 0;
+}
+
+/* the watcher thread over the fake device, the GPU finishing nothing (limit 0.3 s): what it flagged and whether
+the game ended. render: a render thread waiting in serial_wait, started 0.2 s after the watcher (the watcher's
+count the longer); else none takes the watcher's word up (a render thread in a call into the driver, or a wait,
+that does not return) */
+static void hang_watcher_run(int render, uint64_t *flagged, int *ended)
+{
+	pthread_t thread, render_thread;
+	double began = seconds_now();
+
+	hang_device(0.3);
+	memset(&watcher, 0, sizeof(watcher));
+	pthread_mutex_init(&watcher.lock, NULL);
+	pthread_cond_init(&watcher.wake, NULL);
+	watcher.seen = 3;
+	watcher.wanted = 6;
+	watcher.completed = hang_completed;
+	fatal_thread_ends = 1;
+	assert(pthread_create(&thread, NULL, watcher_main, NULL) == 0);
+	if (render)
+	{
+		usleep(200000);
+		assert(pthread_create(&render_thread, NULL, hang_render_main, NULL) == 0);
+	}
+	/* (past the flag and the grace) */
+	while (seconds_now() - began < 0.3 + XGPU_HANG_GRACE + 1.0 && !__atomic_load_n(&fatals, __ATOMIC_SEQ_CST))
+		usleep(5000);
+	*flagged = __atomic_load_n(&vk.hang.hung, __ATOMIC_ACQUIRE);
+	*ended = __atomic_load_n(&fatals, __ATOMIC_SEQ_CST);
+	if (render)
+		pthread_join(render_thread, NULL);
+	/* (stopped before the grace after a render thread's report: else it would wait for the reporter for ever) */
+	pthread_mutex_lock(&watcher.lock);
+	watcher.stopping = 1;
+	pthread_mutex_unlock(&watcher.lock);
+	pthread_join(thread, NULL);
+	fatal_thread_ends = 0;
+	vk.lost.reporting = 0;
+}
+
+static void *hang_watcher_main(void *unused)
+{
+	return watcher_main(unused);
+}
+
+static void hang_watcher_test(void)
+{
+	uint64_t flagged;
+	int ended;
+	pthread_t other;
+	volatile int returned = 0;
+
+	/* the render thread waiting and looking: the watcher flags the hang and the render thread reports it */
+	hang_watcher_run(1, &flagged, &ended);
+	assert(flagged && ended == 1 && lost_line_count("the GPU finished nothing for") == 1);
+	assert(!lost_line_count("(by the watcher") && lost_line_count("the device was taken as lost: submission 6") == 1);
+	/* no render thread takes the word up: after the grace the watcher reports, off the thread, and the game ends there */
+	hang_locked_in_report = 0;
+	hang_counter_calls = 0;
+	hang_watcher_run(0, &flagged, &ended);
+	assert(flagged && ended == 1);
+	assert(lost_line_count("the GPU finished nothing for") == 1 && lost_line_count("(by the watcher") == 1);
+	assert(lost_line_count("the GPU has not passed serial 4") == 1 && lost_line_count("the device was taken as lost") == 1);
+	/* (its calls into the driver made with the state's lock free) */
+	assert(hang_counter_calls && !hang_locked_in_report);
+
+	/* the GPU finishing a submission: the watcher takes its flag down */
+	hang_device(0.3);
+	vk.hang.hung = 12345;
+	hang_wait_passes = 1;
+	hang_value = 6;
+	memset(&watcher, 0, sizeof(watcher));
+	pthread_mutex_init(&watcher.lock, NULL);
+	pthread_cond_init(&watcher.wake, NULL);
+	watcher.seen = 3;
+	watcher.wanted = 6;
+	watcher.completed = hang_completed;
+	assert(pthread_create(&other, NULL, hang_watcher_main, NULL) == 0);
+	while (__atomic_load_n(&watcher.seen, __ATOMIC_ACQUIRE) < 6)
+		usleep(1000);
+	pthread_mutex_lock(&watcher.lock);
+	watcher.stopping = 1;
+	pthread_cond_signal(&watcher.wake);
+	pthread_mutex_unlock(&watcher.lock);
+	pthread_join(other, NULL);
+	assert(!vk.hang.hung && !fatals);
+
+	/* a watcher idle for longer than the limit, then a submission the GPU finishes within it: nothing is flagged (the
+	count starts where the watcher begins to wait, not where it was last idle or began) */
+	hang_device(0.3);
+	memset(&watcher, 0, sizeof(watcher));
+	pthread_mutex_init(&watcher.lock, NULL);
+	pthread_cond_init(&watcher.wake, NULL);
+	watcher.seen = watcher.wanted = 3;
+	watcher.completed = hang_completed;
+	fatal_thread_ends = 1;
+	assert(pthread_create(&other, NULL, hang_watcher_main, NULL) == 0);
+	usleep(600000);
+	hang_pass_wall = seconds_now() + 0.15;
+	pthread_mutex_lock(&watcher.lock);
+	watcher.wanted = 4;
+	pthread_cond_signal(&watcher.wake);
+	pthread_mutex_unlock(&watcher.lock);
+	for (flagged = 0; flagged < 300 && __atomic_load_n(&watcher.seen, __ATOMIC_ACQUIRE) < 4; flagged++)
+		usleep(10000);
+	assert(__atomic_load_n(&watcher.seen, __ATOMIC_ACQUIRE) == 4);
+	pthread_mutex_lock(&watcher.lock);
+	watcher.stopping = 1;
+	pthread_cond_signal(&watcher.wake);
+	pthread_mutex_unlock(&watcher.lock);
+	pthread_join(other, NULL);
+	fatal_thread_ends = 0;
+	assert(!hang_hung_at_pass && !vk.hang.hung && !fatals && !logged_count);
+	hang_pass_wall = 0.0;
+
+	/* the named work recorded under the state lock: held by another, a recording waits for it */
+	reset();
+	vk.hang_limit = 1.0;
+	vk.recording = 1;
+	vk.slot = &vk.slots[1];
+	pthread_mutex_lock(&state_lock);
+	assert(pthread_create(&other, NULL, hang_slot_work_main, (void *)&returned) == 0);
+	usleep(150000);
+	assert(!returned && vk.slots[1].work_count == 0);
+	pthread_mutex_unlock(&state_lock);
+	pthread_join(other, NULL);
+	assert(returned && vk.slots[1].work_count == 1);
+	/* the markers' buffer, made at the first marker, given to a report under the lock too */
+	vk.device = (VkDevice)(uintptr_t)0x20;
+	vk.memory_properties.memoryTypeCount = 1;
+	vk.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+	vk.memory_properties.memoryHeapCount = 1;
+	vk.memory_properties.memoryHeaps[0].size = 1u << 30;
+	vkCreateBuffer = lost_create_buffer;
+	vkGetBufferMemoryRequirements = lost_buffer_requirements;
+	vkAllocateMemory = lost_allocate;
+	vkBindBufferMemory = lost_bind_buffer;
+	vkMapMemory = lost_map;
+	lost_buffer_fails = 0;
+	returned = 0;
+	pthread_mutex_lock(&state_lock);
+	assert(pthread_create(&other, NULL, hang_markers_main, (void *)&returned) == 0);
+	usleep(150000);
+	assert(!returned && !vk.lost.markers_mapped);
+	pthread_mutex_unlock(&state_lock);
+	pthread_join(other, NULL);
+	assert(returned && vk.lost.markers_mapped == (volatile uint32_t *)lost_marker_memory);
+	/* without a limit the lock is not taken (nothing off the render thread reads the state) */
+	vk.hang_limit = 0.0;
+	returned = 0;
+	pthread_mutex_lock(&state_lock);
+	assert(pthread_create(&other, NULL, hang_slot_work_main, (void *)&returned) == 0);
+	pthread_join(other, NULL);
+	pthread_mutex_unlock(&state_lock);
+	assert(returned && vk.slots[1].work_count == 1 && vk.slots[1].work_times[0] == 2);
+	reset();
+}
+
+static void hang_test(void)
+{
+	uint64_t progress;
+	double progressed, began, now;
+	int result;
+	pthread_t other;
+
+	/* the setting, where the device is made: off unless set */
+	unsetenv("HALO_VULKAN_HANG_SECONDS");
+	vk.hang_limit = 99.0;
+	hang_settings_read();
+	assert(vk.hang_limit == 0.0);
+	setenv("HALO_VULKAN_HANG_SECONDS", "15", 1);
+	hang_settings_read();
+	assert(vk.hang_limit == 15.0);
+	unsetenv("HALO_VULKAN_HANG_SECONDS");
+
+	hang_device(0.0);
+	/* the limit off: a wait that times out is a timeout however long the GPU has done nothing; the driver is not
+	asked of the GPU's progress, the clock is not looked at, nothing is logged or ended */
+	progress = vk.completed;
+	began = progressed = seconds_now() - 1000.0;
+	result = hang_step_run(0.0, 5, &progress, &progressed);
+	assert(result == VK_TIMEOUT && !fatals && !logged_count && progressed == began);
+	assert(hang_waits == 1 && hang_counter_calls == 0 && __atomic_load_n(&hang_wait_ns_asked, __ATOMIC_RELAXED) == SERIAL_STALL_NS);
+	/* (and the watcher's word is not looked at either) */
+	vk.hang.hung = 1;
+	result = hang_step_run(0.0, 5, &progress, &progressed);
+	assert(result == VK_TIMEOUT && !fatals && !logged_count);
+	vk.hang.hung = 0;
+
+	/* a limit not yet reached: a timeout, nothing logged; the wait no longer than the render thread's poll */
+	progressed = seconds_now();
+	result = hang_step_run(30.0, 5, &progress, &progressed);
+	assert(result == VK_TIMEOUT && !fatals && !logged_count && __atomic_load_n(&hang_wait_ns_asked, __ATOMIC_RELAXED) <= HANG_POLL_NS);
+
+	/* the GPU's progress between the waits (the timeline moved, short of the serial): the count starts again */
+	progressed = seconds_now() - 1000.0;
+	hang_step = 1;
+	result = hang_step_run(30.0, 99, &progress, &progressed);
+	assert(result == VK_TIMEOUT && !fatals && !logged_count && seconds_now() - progressed < 5.0 && progress == 4);
+	/* the serial passed: success, as the wait would have ended */
+	hang_value = 10;
+	result = hang_step_run(30.0, 5, &progress, &progressed);
+	assert(result == VK_SUCCESS && !fatals);
+	hang_step = 0;
+	hang_value = 3;
+	vk.completed = 3;
+	progress = 3;
+
+	/* the watcher's word that the GPU is hung is taken up by the render thread, which is waiting, with the
+	watcher's count (7 s): the stall's line, what is known of the submission and of its frame's timestamps, the
+	lost device's report of what a device not said to be lost may be asked (its markers, not its fault nor its
+	checkpoints), and the game ended as for the driver's own loss */
+	vk.lost.fault_info = lost_fault_info;
+	vk.lost.checkpoint_data = lost_checkpoint_data;
+	vk.lost.markers_mapped = lost_marker_words;
+	lost_marker_words[0] = xgpu_fault_marker(5, 1);
+	lost_marker_words[1] = xgpu_fault_marker(5, 0);
+	lost_fault_calls = 0;
+	lost_checkpoint_total = 0;
+	kt.every = 1;
+	now = seconds_now();
+	progressed = now;
+	vk.hang.hung = (uint64_t)((now - 7.0) * 1e6) + 1;
+	vk.slots[5].work_count = 2;
+	strcpy(vk.slots[5].works[0], "alpha");
+	strcpy(vk.slots[5].works[1], "beta");
+	vk.slots[5].work_times[0] = vk.slots[5].work_times[1] = 1;
+	result = hang_step_run(30.0, 5, &progress, &progressed);
+	assert(result == -1000 && fatals == 1);
+	assert(lost_line_count("the GPU finished nothing for 7.") == 1 && !lost_line_count("by the watcher"));
+	assert(lost_line_count("the GPU has not passed serial 5") == 1 && lost_line_count("serial 5: not in a frame") == 1);
+	assert(lost_line_count("the device was taken as lost: submission 6 recorded or being recorded, 3 passed") == 1);
+	assert(lost_line_count("the driver has not said the device is lost") == 1 && !lost_line_count("the device was lost"));
+	assert(lost_fault_calls == 0 && lost_checkpoint_total == 0 && !lost_line_count("the device's fault"));
+	assert(lost_line_count("the last step begun: beta (submission 5)") == 1);
+	assert(lost_line_index("the GPU finished nothing for") < lost_line_index("the GPU has not passed serial 5") &&
+		lost_line_index("the GPU has not passed serial 5") < lost_line_index("the device was taken as lost"));
+	/* (the submission's work, by the stall's lines and the report's) */
+	assert(lost_line_count("serial 5's work: alpha, beta (0 more not named)") == 2);
+	vk.hang.hung = 0;
+	vk.lost.reporting = 0;
+	vk.lost.fault_info = NULL;
+	vk.lost.checkpoint_data = NULL;
+	vk.lost.markers_mapped = NULL;
+
+	/* nothing finished for the limit by the render thread's own count: the same */
+	progress = 3;
+	progressed = seconds_now() - 40.0;
+	result = hang_step_run(30.0, 5, &progress, &progressed);
+	assert(result == -1000 && fatals == 1 && lost_line_count("the GPU finished nothing for 4") == 1);
+	vk.lost.reporting = 0;
+
+	/* the watcher's report: says it is the watcher's, does not read the render thread's debug.kernel_times state,
+	takes the state at once under the state lock (held by another, the report waits for it), and asks the driver
+	with the lock free */
+	logged_count = 0;
+	fatals = 0;
+	hang_locked_in_report = 0;
+	hang_counter_calls = 0;
+	vk.hang_limit = 30.0;
+	/* (the submission's slot as the state holds it: three of its work not named, a semaphore it signals, its frame, and
+	the frame the game is at) */
+	vk.slots[5].works_dropped = 3;
+	vk.slots[5].signalled = (VkSemaphore)(uintptr_t)0x55;
+	vk.slots[5].frame = 41;
+	vk.frame = 77;
+	fatal_thread_ends = 1;
+	pthread_mutex_lock(&state_lock);
+	assert(pthread_create(&other, NULL, hang_report_main, NULL) == 0);
+	usleep(150000);
+	assert(!logged_count && !__atomic_load_n(&fatals, __ATOMIC_SEQ_CST));
+	pthread_mutex_unlock(&state_lock);
+	pthread_join(other, NULL);
+	fatal_thread_ends = 0;
+	assert(fatals == 1 && lost_line_count("(by the watcher: the render thread did not take it up)") == 1);
+	assert(lost_line_count("the GPU has not passed serial 5") == 1 && !lost_line_count("not in a frame"));
+	assert(lost_line_count("the device was taken as lost") == 1 && hang_counter_calls && !hang_locked_in_report);
+	assert(lost_line_count("3 more not named") == 2 && lost_line_count("signalled the presentable semaphore") == 1);
+	assert(lost_line_count("6 taken, frame 77") == 1 && lost_line_count("frame 41's, on the one queue") == 1);
+	vk.slots[5].works_dropped = 0;
+	vk.slots[5].signalled = VK_NULL_HANDLE;
+	kt.every = 0;
+	vk.lost.reporting = 0;
+
+	/* the reporter itself, met by a loss in its own report, is not to report again, nor to wait for itself */
+	{
+		double met = seconds_now();
+
+		vk.lost.reporting = 0;
+		assert(lost_report_owned() == 1);
+		assert(lost_report_owned() == 0 && seconds_now() - met < XGPU_HANG_GRACE / 2.0);
+		vk.lost.reporting = 0;
+	}
+
+	/* a second thread meeting the loss while another reports waits for it to end the game, and does not report: it waits
+	XGPU_HANG_GRACE seconds (the reporter may be in a call into the driver that does not return), then goes on to end
+	the game itself; device_lost_report returns to check's host_fatal, hang_lost's goes on to its own */
+	{
+		int returned = 0, ended = 0;
+		pthread_t second;
+		double met;
+
+		logged_count = 0;
+		fatals = 0;
+		vk.lost.reporting = 1;
+		memset(&vk.lost.reporter, 0, sizeof(vk.lost.reporter));
+		fatal_thread_ends = 1;
+		met = seconds_now();
+		assert(pthread_create(&other, NULL, hang_loser_main, (void *)&returned) == 0);
+		assert(pthread_create(&second, NULL, hang_report_main, NULL) == 0);
+		usleep(300000);
+		assert(!__atomic_load_n(&returned, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fatals, __ATOMIC_SEQ_CST) && !logged_count);
+		while (seconds_now() - met < XGPU_HANG_GRACE + 4.0 && (!__atomic_load_n(&returned, __ATOMIC_ACQUIRE) ||
+			!(ended = __atomic_load_n(&fatals, __ATOMIC_SEQ_CST))))
+			usleep(10000);
+		assert(__atomic_load_n(&returned, __ATOMIC_ACQUIRE) && ended == 1 && !logged_count);
+		assert(seconds_now() - met >= XGPU_HANG_GRACE - 0.1);
+		pthread_join(other, NULL);
+		pthread_join(second, NULL);
+		fatal_thread_ends = 0;
+		vk.lost.reporting = 0;
+		fatals = 0;
+	}
+
+	/* serial_wait over the fake clock, the serial passing 13.1 s in: with a limit (30 s, not reached), the render
+	thread looks every 250 ms, the stall's line said once, at 10 s, and the time after it counted from then */
+	hang_device(30.0);
+	test_clock_moved = 1;
+	log_warnings = 1;
+	hang_pass_at = seconds_now() + 13.1;
+	serial_wait(5);
+	assert(!fatals && lost_line_count("the GPU has not passed serial 5 in 10 s") == 1);
+	assert(lost_line_count("serial 5 passed after 3 s more") == 1 && hang_waits > 50);
+	/* without one, the same: waited for 10 s at a time, the stall said after the first */
+	hang_device(0.0);
+	hang_waits = 0;
+	hang_pass_at = seconds_now() + 25.5;
+	serial_wait(5);
+	assert(!fatals && lost_line_count("the GPU has not passed serial 5 in 10 s") == 1);
+	assert(lost_line_count("serial 5 passed after 15 s more") == 1 && hang_waits == 3);
+	test_clock_moved = 0;
+	test_clock_ahead = 0.0;
+	log_warnings = 0;
+	reset();
+}
+
 int main(void)
 {
 	static const int32_t full[1][4] = { { 0, 0, 64, 48 } };
@@ -5650,6 +6168,8 @@ int main(void)
 	}
 	device_lost_test();
 	device_make_chain_test();
+	hang_test();
+	hang_watcher_test();
 	reset();
 	puts("Vulkan passes, image views, vertex bindings, synchronization, anti-aliasing, the window and display.hdr passed");
 	return 0;

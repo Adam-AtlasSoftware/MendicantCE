@@ -1449,7 +1449,10 @@ static struct
 	(VK_NV_device_diagnostic_checkpoints), each present on the device only */
 	struct
 	{
+		/* the thread that reports the loss (the first to ask: the others wait for it to end the game);
+		both written and read atomically */
 		int reporting;
+		pthread_t reporter;
 		PFN_vkGetDeviceFaultInfoEXT fault_info;
 		PFN_vkCmdWriteBufferMarkerAMD write_marker;
 		PFN_vkCmdSetCheckpointNV set_checkpoint;
@@ -1460,6 +1463,12 @@ static struct
 		struct allocation markers_memory;
 		volatile uint32_t *markers_mapped;
 	} lost;
+	/* HALO_VULKAN_HANG_SECONDS (xgpu_hang_limit; 0: off), read where the device is made
+	(hang_settings_read), and the watcher thread's word to the render thread of a GPU that has finished
+	nothing for that long, for it to report: 0, or where the watcher's count began (in microseconds of
+	seconds_now, plus 1), written and read atomically */
+	double hang_limit;
+	struct { uint64_t hung; } hang;
 	int recording, early_recording;
 	/* the early command buffer holds work of this submission's (not only
 	the frame's GPU time's first timestamp) */
@@ -2340,8 +2349,9 @@ static uint64_t completed_serial(void)
 {
 	uint64_t value = vk.completed;
 
+	/* (written atomically: a report off the render thread reads it, lost_state_take) */
 	if (vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value) == VK_SUCCESS && value > vk.completed)
-		vk.completed = value;
+		__atomic_store_n(&vk.completed, value, __ATOMIC_RELAXED);
 	return vk.completed;
 }
 
@@ -2366,9 +2376,77 @@ static void ring_reclaim(void);
 
 static void kt_stalled(uint64_t serial);
 
+/* What a report reads of the state, the serial, what has passed, the frame, the slots' submissions and named
+work and the markers' buffer, is taken at once (lost_state_take) under this lock, which the render thread
+changes them under, and only briefly: never across a call into the driver. The report is then made from
+what was taken, with no lock held, its calls into the driver after. Only with HALO_VULKAN_HANG_SECONDS: without
+it no report is made off the render thread, and the lock is not taken */
+static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void state_lock_take(void)
+{
+	if (vk.hang_limit > 0.0)
+		pthread_mutex_lock(&state_lock);
+}
+
+static void state_lock_give(void)
+{
+	if (vk.hang_limit > 0.0)
+		pthread_mutex_unlock(&state_lock);
+}
+
+/* (serial_stalled, a lost device's report) a slot as the report reads it */
+struct lost_slot
+{
+	uint64_t serial, frame;
+	VkSemaphore waited, signalled;
+	uint32_t buffers, work_count, works_dropped;
+	char works[SLOT_WORKS][SLOT_WORK_NAME];
+	uint32_t work_times[SLOT_WORKS];
+};
+
+struct lost_state
+{
+	uint64_t serial, completed, frame;
+	int have_markers;
+	uint32_t begun, done;
+	struct lost_slot slots[SLOTS];
+};
+
+/* what a report reads, taken at once */
+static void lost_state_take(struct lost_state *state)
+{
+	uint32_t index;
+
+	state_lock_take();
+	state->serial = vk.serial;
+	state->completed = __atomic_load_n(&vk.completed, __ATOMIC_RELAXED);
+	state->frame = vk.frame;
+	/* (the markers as the GPU last wrote them: the host's memory, not the state's) */
+	state->have_markers = vk.lost.markers_mapped != NULL;
+	state->begun = state->have_markers ? vk.lost.markers_mapped[0] : 0;
+	state->done = state->have_markers ? vk.lost.markers_mapped[1] : 0;
+	for (index = 0; index < SLOTS; index++)
+	{
+		const struct slot *slot = &vk.slots[index];
+		struct lost_slot *said = &state->slots[index];
+
+		said->serial = slot->serial;
+		said->frame = slot->frame;
+		said->waited = slot->waited;
+		said->signalled = slot->signalled;
+		said->buffers = slot->buffers;
+		said->work_count = slot->work_count < SLOT_WORKS ? slot->work_count : SLOT_WORKS;
+		said->works_dropped = slot->works_dropped;
+		memcpy(said->works, slot->works, sizeof(said->works[0]) * said->work_count);
+		memcpy(said->work_times, slot->work_times, sizeof(said->work_times[0]) * said->work_count);
+	}
+	state_lock_give();
+}
+
 /* (serial_stalled, device_lost_report) the named work recorded into a
 submission, in order, each with how many times in a row */
-static void slot_works_log(const struct slot *slot, uint64_t serial)
+static void slot_works_log(const struct lost_slot *slot, uint64_t serial)
 {
 	char line[512];
 	size_t used;
@@ -2397,23 +2475,22 @@ static void slot_works_log(const struct slot *slot, uint64_t serial)
 		line, slot->work_count ? "" : "none named", slot->works_dropped);
 }
 
-/* (serial_wait) the GPU has not passed serial in SERIAL_STALL_NS: what is
-known of it logged, for a GPU that hangs (an endless shader, a dispatch
+/* (serial_wait, hang_lost) the GPU has not passed serial in SERIAL_STALL_NS: what is
+known of it logged from state (lost_state_take), for a GPU that hangs (an endless shader, a dispatch
 beyond the device's limits: the driver may stop the work and never signal
 the timeline, nor say the device is lost) to be found: the timeline's
 value as the driver gives it now, the stuck submission's frame, semaphores
-and named work, and where debug.kernel_times times its frame, the first of
-its timestamps the GPU never wrote */
-static void serial_stalled(uint64_t serial)
+and named work */
+static void serial_stalled_log(const struct lost_state *state, uint64_t serial)
 {
-	const struct slot *slot = &vk.slots[serial % SLOTS];
+	const struct lost_slot *slot = &state->slots[serial % SLOTS];
 	uint64_t value = 0;
 	VkResult result = vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value);
 
 	host_logf(HOST_LOG_ERROR, "vulkan: the GPU has not passed serial %llu in %llu s: the timeline at %llu (%s), "
 		"%llu passed, %llu taken, frame %llu", (unsigned long long)serial,
 		(unsigned long long)(SERIAL_STALL_NS / 1000000000ull), (unsigned long long)value, result_name(result),
-		(unsigned long long)vk.completed, (unsigned long long)vk.serial, (unsigned long long)vk.frame);
+		(unsigned long long)state->completed, (unsigned long long)state->serial, (unsigned long long)state->frame);
 	if (slot->serial != serial)
 	{
 		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its slot holds %llu now, nothing more known",
@@ -2429,13 +2506,23 @@ static void serial_stalled(uint64_t serial)
 		(void *)(uintptr_t)slot->waited, slot->signalled ? "the presentable" : "no",
 		(void *)(uintptr_t)slot->signalled);
 	slot_works_log(slot, serial);
+}
+
+/* (serial_wait, the render thread's) the same, and where debug.kernel_times times its frame, the first of
+its timestamps the GPU never wrote */
+static void serial_stalled(uint64_t serial)
+{
+	static struct lost_state state;
+
+	lost_state_take(&state);
+	serial_stalled_log(&state, serial);
 	kt_stalled(serial);
 }
 
 /* (xgpu_vulkan_work_timed) named work recorded into the submission being
 recorded, for serial_stalled and a lost device's report; its number in the
 submission's list, XGPU_FAULT_UNNAMED if it is not listed */
-static uint32_t slot_work(const char *name)
+static uint32_t slot_work_locked(const char *name)
 {
 	struct slot *slot = vk.recording ? vk.slot : NULL;
 	char text[SLOT_WORK_NAME];
@@ -2461,6 +2548,16 @@ static uint32_t slot_work(const char *name)
 	return XGPU_FAULT_UNNAMED;
 }
 
+static uint32_t slot_work(const char *name)
+{
+	uint32_t work;
+
+	state_lock_take();
+	work = slot_work_locked(name);
+	state_lock_give();
+	return work;
+}
+
 /* ---------- a lost device's report
 
 A lost device (VK_ERROR_DEVICE_LOST: the driver's timeout, a page fault)
@@ -2475,15 +2572,15 @@ marker or a VK_NV_device_diagnostic_checkpoints checkpoint at each, which
 costs a little each submission, so it is asked for. A device without an
 extension lacks what it gives. */
 
-/* (xgpu_fault_format) the work a marker names, from the slots as they stand */
+/* (xgpu_fault_format) the work a marker names, from the slots as they were taken (context: the lost_state) */
 static void lost_work_name(void *context, uint32_t serial, uint32_t work, char *text, size_t size)
 {
+	const struct lost_state *state = (const struct lost_state *)context;
 	uint32_t index;
 
-	(void)context;
 	for (index = 0; index < SLOTS; index++)
 	{
-		const struct slot *slot = &vk.slots[index];
+		const struct lost_slot *slot = &state->slots[index];
 
 		if ((uint32_t)(slot->serial & 0xffffffu) == serial && slot->serial && work < slot->work_count)
 		{
@@ -2511,7 +2608,9 @@ static int lost_markers_make(void)
 		return 0;
 	}
 	memset(mapped, 0, 16);
+	state_lock_take();
 	vk.lost.markers_mapped = (volatile uint32_t *)mapped;
+	state_lock_give();
 	return 1;
 }
 
@@ -2533,15 +2632,10 @@ static void lost_work_marker(VkCommandBuffer commands, uint32_t work)
 		vk.lost.set_checkpoint(commands, (const void *)(uintptr_t)marker);
 }
 
-/* what the device says: its markers, its checkpoints, its fault */
+/* what the lost device says: its checkpoints, its fault (asked only of a device the driver has said is lost:
+VUID-vkGetQueueCheckpointDataNV-queue-02025, VUID-vkGetDeviceFaultInfoEXT-device-07336) */
 static void lost_device_says(struct xgpu_fault_report *report, char *description, VkDeviceFaultVendorInfoEXT *vendors)
 {
-	if (vk.lost.markers_mapped)
-	{
-		report->have_markers = 1;
-		report->begun = vk.lost.markers_mapped[0];
-		report->done = vk.lost.markers_mapped[1];
-	}
 	if (vk.lost.checkpoint_data)
 	{
 		VkCheckpointDataNV points[16];
@@ -2737,35 +2831,58 @@ static void lost_test_record(VkCommandBuffer commands)
 		(unsigned long long)vk.serial);
 }
 
-/* (check) the device lost: what is known logged, once */
-static void device_lost_report(void)
+/* (check, hang_lost) whether this thread is to report the loss: the first to ask is. The thread that asks
+again is the reporter itself, met by a loss in its own report: it goes on to end the game. Another waits for
+the reporter to end the game rather than end it first, cutting the report short, but not for ever: a
+reporter in a call into the driver that does not return would leave the game hung as it was, so it waits
+XGPU_HANG_GRACE seconds, and then goes on to end the game itself */
+static int lost_report_owned(void)
+{
+	if (__atomic_exchange_n(&vk.lost.reporting, 1, __ATOMIC_ACQ_REL))
+	{
+		if (!pthread_equal(__atomic_load_n(&vk.lost.reporter, __ATOMIC_ACQUIRE), pthread_self()))
+		{
+			struct timespec wait;
+
+			wait.tv_sec = (time_t)XGPU_HANG_GRACE;
+			wait.tv_nsec = (long)((XGPU_HANG_GRACE - (double)(time_t)XGPU_HANG_GRACE) * 1e9);
+			(void)nanosleep(&wait, NULL);
+		}
+		return 0;
+	}
+	__atomic_store_n(&vk.lost.reporter, pthread_self(), __ATOMIC_RELEASE);
+	return 1;
+}
+
+/* the report, from state (lost_state_take). declared: the device was taken as lost (HALO_VULKAN_HANG_SECONDS),
+the driver not having said so, and it is not asked what only a lost device may be asked, its fault and its
+checkpoints; the markers, the host's memory, are read either way */
+static void lost_report(struct lost_state *state, int declared)
 {
 	/* (static: the report is large, and a lost device's thread may be a small one's) */
 	static struct xgpu_fault_report report;
 	static char description[VK_MAX_DESCRIPTION_SIZE], text[4096];
 	static VkDeviceFaultVendorInfoEXT vendors[XGPU_FAULT_VENDORS];
-	uint64_t serial, first, passed;
+	uint64_t serial, first, passed, value = 0;
 	unsigned dropped;
 	const char *line, *end;
 
-	/* (the render thread's, which records and waits, so that vk.serial and the slots do not
-	move under it; a loss another thread meets while this one reports is not reported again) */
-	if (vk.lost.reporting)
-		return;
-	vk.lost.reporting = 1;
-	/* (a device lost as it is made, before its timeline and functions are there: nothing to ask) */
-	if (!vk.device || !vk.timeline || !vkGetSemaphoreCounterValue)
-	{
-		host_logf(HOST_LOG_ERROR, "vulkan: the device was lost before it was made: nothing more is known");
-		return;
-	}
 	/* (what the driver says the timeline has reached, if it still says: else what was last known) */
-	passed = completed_serial();
-	host_logf(HOST_LOG_ERROR, "vulkan: the device was lost: submission %llu recorded or being recorded, %llu passed",
-		(unsigned long long)vk.serial, (unsigned long long)passed);
+	passed = state->completed;
+	if (vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value) == VK_SUCCESS && value > passed)
+		passed = value;
+	host_logf(HOST_LOG_ERROR, "vulkan: the device was %s: submission %llu recorded or being recorded, %llu passed",
+		declared ? "taken as lost" : "lost", (unsigned long long)state->serial, (unsigned long long)passed);
 	memset(&report, 0, sizeof(report));
-	lost_device_says(&report, description, vendors);
-	xgpu_fault_format(&report, lost_work_name, NULL, text, sizeof(text), &dropped);
+	report.have_markers = state->have_markers;
+	report.begun = state->begun;
+	report.done = state->done;
+	if (declared)
+		host_logf(HOST_LOG_ERROR, "vulkan: the driver has not said the device is lost: its fault and checkpoints are "
+			"not asked for");
+	else
+		lost_device_says(&report, description, vendors);
+	xgpu_fault_format(&report, lost_work_name, state, text, sizeof(text), &dropped);
 	for (line = text; *line; line = end + 1)
 	{
 		end = strchr(line, '\n');
@@ -2778,15 +2895,119 @@ static void device_lost_report(void)
 	/* (the named work of the submissions the GPU had not passed, up to the one being recorded,
 	which may be the one that faulted: at most as many as the slots hold) */
 	first = passed + 1;
-	if (vk.serial >= SLOTS && first + SLOTS <= vk.serial)
-		first = vk.serial - SLOTS + 1;
-	for (serial = first; serial <= vk.serial; serial++)
+	if (state->serial >= SLOTS && first + SLOTS <= state->serial)
+		first = state->serial - SLOTS + 1;
+	for (serial = first; serial <= state->serial; serial++)
 	{
-		const struct slot *slot = &vk.slots[serial % SLOTS];
+		const struct lost_slot *slot = &state->slots[serial % SLOTS];
 
 		if (slot->serial == serial)
 			slot_works_log(slot, serial);
 	}
+}
+
+/* (the reporter's alone: lost_report_owned) */
+static struct lost_state lost_said;
+
+/* (check) the device lost: what is known logged, once */
+static void device_lost_report(void)
+{
+	if (!lost_report_owned())
+		return;
+	/* (a device lost as it is made, before its timeline and functions are there: nothing to ask) */
+	if (!vk.device || !vk.timeline || !vkGetSemaphoreCounterValue)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: the device was lost before it was made: nothing more is known");
+		return;
+	}
+	lost_state_take(&lost_said);
+	lost_report(&lost_said, 0);
+}
+
+/* HALO_VULKAN_HANG_SECONDS: a GPU that has finished nothing for vk.hang_limit seconds while a
+submission is waited for (by the render thread's serial_wait, or by the watcher thread, which waits for
+every submission) is taken as a lost device, and the game ends as it does for VK_ERROR_DEVICE_LOST.
+Not told apart from a hang: a submission waiting for a swapchain image (a window the compositor stops
+presenting) finishes nothing either; the limit is to be well above the longest work or wait the GPU is
+legitimately given. The async queue's own timeline is not watched. */
+
+/* (device_make) the limit: 0 (off) unless the setting is a number above 0 */
+static void hang_settings_read(void)
+{
+	vk.hang_limit = xgpu_hang_limit(getenv("HALO_VULKAN_HANG_SECONDS"));
+}
+
+/* (the frame's end) the next frame's number, which a report reads (lost_state_take) */
+static void frame_advance(void)
+{
+	state_lock_take();
+	vk.frame++;
+	state_lock_give();
+}
+
+/* What is known of the stall logged, and the lost device's report, from one state taken at once
+(lost_state_take), of what a device the driver has not said is lost can be asked (lost_report's declared); the
+game ends as it does for VK_ERROR_DEVICE_LOST. stalled_for: how long the GPU has finished nothing, by the count
+of the thread that saw it. By the render thread, waiting, or by the watcher (off_thread) for a render thread
+that did not take its word up (it is in a call into the driver, or a wait, that does not return); the watcher
+does not read the render thread's debug.kernel_times state */
+static void hang_lost(uint64_t serial, double stalled_for, int off_thread)
+{
+	if (lost_report_owned())
+	{
+		lost_state_take(&lost_said);
+		host_logf(HOST_LOG_ERROR, "vulkan: the GPU finished nothing for %.1f s while serial %llu was waited for "
+			"(HALO_VULKAN_HANG_SECONDS), %llu passed: taken as a lost device%s", stalled_for, (unsigned long long)serial,
+			(unsigned long long)lost_said.completed, off_thread ? " (by the watcher: the render thread did not take it up)" : "");
+		serial_stalled_log(&lost_said, serial);
+		if (!off_thread)
+			kt_stalled(serial);
+		lost_report(&lost_said, 1);
+	}
+	host_fatal("vulkan: the device was taken as lost (HALO_VULKAN_HANG_SECONDS)");
+}
+
+/* the render thread, waiting, looks at the GPU this often when there is a limit: the watcher's word is
+taken up by it then */
+#define HANG_POLL_NS 250000000ull
+
+/* one wait on the timeline for serial, of at most SERIAL_STALL_NS (less where the limit falls sooner, or
+HANG_POLL_NS): its result. With a limit, the GPU's progress is looked at as a wait ends: the
+watcher's word that the GPU is hung, with the watcher's count, or the render thread's own count of the limit
+without progress, is taken as lost (hang_lost). Without one, the wait is as it was */
+static VkResult serial_wait_step(const VkSemaphoreWaitInfo *info, uint64_t serial, double limit, uint64_t *progress,
+	double *progressed)
+{
+	VkResult result;
+	uint64_t wait_ns = SERIAL_STALL_NS, hung;
+	double now;
+
+	if (limit > 0.0)
+	{
+		wait_ns = xgpu_hang_wait_ns(limit, seconds_now() - *progressed, SERIAL_STALL_NS);
+		if (wait_ns > HANG_POLL_NS)
+			wait_ns = HANG_POLL_NS;
+	}
+	result = vkWaitSemaphores(vk.device, info, wait_ns);
+	if (limit <= 0.0)
+		return result;
+	if (result != VK_TIMEOUT)
+		return result;
+	now = seconds_now();
+	if (completed_serial() >= serial)
+		return VK_SUCCESS;
+	if (vk.completed != *progress)
+	{
+		*progress = vk.completed;
+		*progressed = now;
+		return VK_TIMEOUT;
+	}
+	hung = __atomic_load_n(&vk.hang.hung, __ATOMIC_ACQUIRE);
+	if (hung)
+		hang_lost(serial, now - (double)(hung - 1) * 1e-6, 0);
+	else if (xgpu_hang_expired(limit, now - *progressed))
+		hang_lost(serial, now - *progressed, 0);
+	return VK_TIMEOUT;
 }
 
 /* waits until the GPU has passed serial */
@@ -2794,8 +3015,9 @@ static void serial_wait(uint64_t serial)
 {
 	VkSemaphoreWaitInfo info;
 	VkResult result;
-	uint64_t stalled;
-	double started;
+	uint64_t progress;
+	double started, began, progressed, told;
+	double limit = vk.hang_limit;
 
 	if (serial_passed(serial))
 		return;
@@ -2805,16 +3027,23 @@ static void serial_wait(uint64_t serial)
 	info.pSemaphores = &vk.timeline;
 	info.pValues = &serial;
 	started = host_load_trace_enabled() ? host_load_trace_clock(CLOCK_MONOTONIC) : -1.0;
+	began = progressed = seconds_now();
+	progress = vk.completed;
 	/* (a wait the GPU has not ended in SERIAL_STALL_NS: reported, then
 	waited for still) */
-	result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS);
+	do
+	{
+		result = serial_wait_step(&info, serial, limit, &progress, &progressed);
+	}
+	while (result == VK_TIMEOUT && limit > 0.0 && seconds_now() - began < (double)(SERIAL_STALL_NS / 1000000000ull));
 	if (result == VK_TIMEOUT)
 	{
 		serial_stalled(serial);
-		for (stalled = 1; (result = vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS)) == VK_TIMEOUT; stalled++)
+		told = seconds_now();
+		while ((result = serial_wait_step(&info, serial, limit, &progress, &progressed)) == VK_TIMEOUT)
 			;
 		host_logf(HOST_LOG_WARN, "vulkan: serial %llu passed after %llu s more", (unsigned long long)serial,
-			(unsigned long long)(stalled * (SERIAL_STALL_NS / 1000000000ull)));
+			(unsigned long long)(seconds_now() - told));
 	}
 	check(result, "vkWaitSemaphores");
 	if (started >= 0.0)
@@ -2858,6 +3087,14 @@ static struct
 
 static void *watcher_main(void *unused)
 {
+	/* (HALO_VULKAN_HANG_SECONDS: the thread waits for every submission whatever the render thread is in,
+	and tells the render thread of a GPU that finishes nothing for that long, which reports it when it is
+	waiting, at its next look; one that has not taken it up in XGPU_HANG_GRACE (it is in a call into the driver,
+	or a wait, that does not return) the watcher reports itself) */
+	struct xgpu_hang_watch hang;
+
+	memset(&hang, 0, sizeof(hang));
+	hang.limit = vk.hang_limit;
 	(void)unused;
 	pthread_mutex_lock(&watcher.lock);
 	while (!watcher.stopping)
@@ -2868,11 +3105,14 @@ static void *watcher_main(void *unused)
 
 		if (watcher.wanted <= watcher.seen)
 		{
+			xgpu_hang_watch_idle(&hang);
 			pthread_cond_wait(&watcher.wake, &watcher.lock);
 			continue;
 		}
 		next = watcher.seen + 1;
 		pthread_mutex_unlock(&watcher.lock);
+		if (hang.limit > 0.0)
+			xgpu_hang_watch_wait(&hang, seconds_now(), next);
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
 		info.semaphoreCount = 1;
@@ -2886,6 +3126,25 @@ static void *watcher_main(void *unused)
 			vk.device, vk.timeline, &value) != VK_SUCCESS)
 		{
 			value = next;
+		}
+		if (hang.limit > 0.0)
+		{
+			double now = seconds_now();
+
+			if (result == VK_SUCCESS)
+			{
+				xgpu_hang_watch_finished(&hang, now);
+				__atomic_store_n(&vk.hang.hung, 0, __ATOMIC_RELEASE);
+			}
+			else if (result == VK_TIMEOUT)
+			{
+				int verdict = xgpu_hang_watch_timeout(&hang, now);
+
+				if (verdict == XGPU_HANG_FLAG)
+					__atomic_store_n(&vk.hang.hung, (uint64_t)(hang.progressed * 1e6) + 1, __ATOMIC_RELEASE);
+				else if (verdict == XGPU_HANG_REPORT)
+					hang_lost(next, now - hang.progressed, 1);
+			}
 		}
 		pthread_mutex_lock(&watcher.lock);
 		if (result == VK_SUCCESS)
@@ -3189,11 +3448,13 @@ static void recording_begin(void)
 	if (slot->serial)
 		serial_wait(slot->serial);
 	vk.slot = slot;
+	state_lock_take();
 	slot->serial = vk.serial;
 	slot->ring_end = 0;
 	slot->frame = vk.frame;
 	slot->waited = slot->signalled = VK_NULL_HANDLE;
 	slot->buffers = slot->work_count = slot->works_dropped = 0;
+	state_lock_give();
 	vkResetCommandPool(vk.device, slot->pool, 0);
 	/* (only the pools sets were allocated from: the others are empty) */
 	if (slot->descriptor_pool_dirty)
@@ -11950,9 +12211,11 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	info.signalSemaphoreCount = signal_semaphore ? 2 : 1;
 	info.pSignalSemaphores = signals;
 	/* (one at a time with display.frame_generation's presenting thread) */
+	state_lock_take();
 	vk.slot->waited = wait_semaphore;
 	vk.slot->signalled = signal_semaphore;
 	vk.slot->buffers = count;
+	state_lock_give();
 	xgpu_vulkan_framegen_queue_lock();
 #ifdef VK_NV_low_latency2
 	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
@@ -11969,7 +12232,9 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 	vk.slot->ring_end = vk.ring_head;
 	vk.recording = 0;
 	vk.early_recording = 0;
+	state_lock_take();
 	vk.serial++;
+	state_lock_give();
 	vk.statistics.submissions++;
 	return serial;
 }
@@ -14539,7 +14804,7 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	are occupied) */
 	if (vk.frame >= 2)
 		queries_publish(vk.frame - 2, 0);
-	vk.frame++;
+	frame_advance();
 	vk.statistics.frames++;
 	completed_serial();
 	draw_times_collect();
@@ -16797,6 +17062,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	else
 		checkpoints = 0;
 
+	/* (HALO_VULKAN_HANG_SECONDS, for the watcher thread and serial_wait) */
+	hang_settings_read();
 	/* (HALO_VULKAN_TEST_DEVICE_LOST: buffer addresses, which its shader's address needs, where the
 	device is not made with them already) */
 	test_from = lost_test_from(getenv("HALO_VULKAN_TEST_DEVICE_LOST"), available12.bufferDeviceAddress);

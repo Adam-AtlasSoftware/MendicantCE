@@ -197,6 +197,112 @@ int main(void)
 		assert(plan.fault == 1 && plan.checkpoints == 0 && plan.markers == 0);
 	}
 
+	/* the hang watch: the setting's value, and a fake clock's waits and verdict (xgpu_hang_*) */
+	{
+		const uint64_t stall = 10000000000ull;
+		double limit, clock, progressed;
+		uint64_t waited;
+		int hung;
+
+		assert(xgpu_hang_limit(NULL) == 0.0 && xgpu_hang_limit("") == 0.0 && xgpu_hang_limit("0") == 0.0);
+		assert(xgpu_hang_limit("-5") == 0.0 && xgpu_hang_limit("soon") == 0.0 && xgpu_hang_limit("nan") == 0.0);
+		assert(xgpu_hang_limit("15") == 15.0 && xgpu_hang_limit("2.5") == 2.5);
+
+		/* off: never expired however long, and the wait is the stall's, whatever the time */
+		assert(!xgpu_hang_expired(0.0, 0.0) && !xgpu_hang_expired(0.0, 1e9) && !xgpu_hang_expired(0.0, -1.0));
+		assert(xgpu_hang_wait_ns(0.0, 0.0, stall) == stall && xgpu_hang_wait_ns(0.0, 1e9, stall) == stall);
+		/* a clock run for a day with the GPU finishing nothing: not hung, ever */
+		for (limit = 0.0, clock = 0.0, hung = 0; clock < 86400.0; clock += xgpu_hang_wait_ns(limit, clock, stall) / 1e9)
+			hung |= xgpu_hang_expired(limit, clock);
+		assert(!hung);
+
+		/* on: expired at the limit and not before; the waits end where it falls */
+		assert(!xgpu_hang_expired(15.0, 14.999) && xgpu_hang_expired(15.0, 15.0) && xgpu_hang_expired(15.0, 100.0));
+		assert(xgpu_hang_wait_ns(15.0, 0.0, stall) == stall);
+		assert(xgpu_hang_wait_ns(15.0, 10.0, stall) == 5000000000ull);
+		assert(xgpu_hang_wait_ns(15.0, 14.9995, stall) == 1000000ull);
+		assert(xgpu_hang_wait_ns(15.0, 15.0, stall) == 1000000ull && xgpu_hang_wait_ns(15.0, 99.0, stall) == 1000000ull);
+		/* (a stall shorter than a millisecond is not made longer) */
+		assert(xgpu_hang_wait_ns(15.0, 99.0, 500000ull) == 500000ull);
+		/* (a time that is not a number, or a limit without an end, never an endless or huge wait) */
+		assert(xgpu_hang_wait_ns(15.0, strtod("nan", NULL), stall) == 1000000ull);
+		assert(xgpu_hang_wait_ns(1e300, 0.0, stall) == stall);
+
+		/* a fake clock, the wait run as serial_wait runs it: the GPU finishes nothing; the verdict comes at 15 s,
+		after waits of 10 s and 5 s */
+		limit = 15.0;
+		clock = progressed = 0.0;
+		waited = 0;
+		for (hung = 0; !hung && clock < 100.0; )
+		{
+			clock += xgpu_hang_wait_ns(limit, clock - progressed, stall) / 1e9;
+			waited++;
+			hung = xgpu_hang_expired(limit, clock - progressed);
+		}
+		assert(hung && waited == 2 && clock == 15.0);
+		/* the GPU finishing something by the second wait's end (the timeline moved, as the check
+		there sees) starts the count again: the verdict at 30 s, not at 15 */
+		clock = progressed = 0.0;
+		waited = 0;
+		for (hung = 0; !hung && clock < 100.0; )
+		{
+			clock += xgpu_hang_wait_ns(limit, clock - progressed, stall) / 1e9;
+			waited++;
+			if (waited == 2)
+				progressed = clock;
+			hung = xgpu_hang_expired(limit, clock - progressed);
+		}
+		assert(hung && clock == 30.0);
+		printf("hang: verdict at %.1f s after %llu waits\n", clock, (unsigned long long)waited);
+	}
+
+	/* the watcher's count (xgpu_hang_watch_*) over a fake clock */
+	{
+		struct xgpu_hang_watch watch;
+
+		/* off: nothing flagged or reported however long, and nothing counted */
+		memset(&watch, 0, sizeof(watch));
+		xgpu_hang_watch_wait(&watch, 0.0, 1);
+		assert(xgpu_hang_watch_timeout(&watch, 1e9) == XGPU_HANG_NONE);
+		assert(xgpu_hang_watch_timeout(&watch, 2e9) == XGPU_HANG_NONE && !watch.flagged && !watch.waiting);
+		xgpu_hang_watch_finished(&watch, 5.0);
+		assert(watch.progressed == 0.0);
+
+		/* on: the count starts where the first wait begins, and is not restarted by waiting on */
+		memset(&watch, 0, sizeof(watch));
+		watch.limit = 15.0;
+		xgpu_hang_watch_wait(&watch, 100.0, 7);
+		assert(watch.progressed == 100.0 && watch.waiting == 7);
+		xgpu_hang_watch_wait(&watch, 110.0, 7);
+		assert(watch.progressed == 100.0);
+		assert(xgpu_hang_watch_timeout(&watch, 114.9) == XGPU_HANG_NONE);
+		/* flagged once at the limit */
+		assert(xgpu_hang_watch_timeout(&watch, 115.0) == XGPU_HANG_FLAG && watch.flagged);
+		assert(xgpu_hang_watch_timeout(&watch, 115.05) == XGPU_HANG_NONE);
+		/* the flag not taken up by the render thread for the grace: the watcher reports, and reports again if asked */
+		assert(xgpu_hang_watch_timeout(&watch, 116.9) == XGPU_HANG_NONE);
+		assert(xgpu_hang_watch_timeout(&watch, 117.0) == XGPU_HANG_REPORT);
+		assert(xgpu_hang_watch_timeout(&watch, 200.0) == XGPU_HANG_REPORT);
+
+		/* the GPU finishing a submission starts the count again, and takes the flag down */
+		xgpu_hang_watch_finished(&watch, 118.0);
+		assert(watch.progressed == 118.0 && !watch.flagged);
+		xgpu_hang_watch_wait(&watch, 119.0, 8);
+		assert(watch.progressed == 118.0);
+		assert(xgpu_hang_watch_timeout(&watch, 132.9) == XGPU_HANG_NONE);
+		assert(xgpu_hang_watch_timeout(&watch, 133.0) == XGPU_HANG_FLAG);
+
+		/* idle (nothing submitted is waited for): the old count is forgotten, a new one starts with the next
+		wait, not at the old time */
+		xgpu_hang_watch_idle(&watch);
+		assert(!watch.waiting && !watch.flagged);
+		xgpu_hang_watch_wait(&watch, 500.0, 9);
+		assert(watch.progressed == 500.0);
+		assert(xgpu_hang_watch_timeout(&watch, 510.0) == XGPU_HANG_NONE);
+		assert(xgpu_hang_watch_timeout(&watch, 515.0) == XGPU_HANG_FLAG);
+		printf("hang watch: flagged and reported as the clock says\n");
+	}
+
 	printf("fault_test: ok\n");
 	return 0;
 }

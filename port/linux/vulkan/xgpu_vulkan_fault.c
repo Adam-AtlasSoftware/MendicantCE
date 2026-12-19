@@ -145,3 +145,75 @@ unsigned xgpu_fault_format(const struct xgpu_fault_report *report, xgpu_fault_wo
 		*dropped_out = dropped;
 	return lines;
 }
+
+double xgpu_hang_limit(const char *setting)
+{
+	double seconds;
+	char *end;
+
+	if (!setting || !*setting)
+		return 0.0;
+	seconds = strtod(setting, &end);
+	/* (not above 0, or not a number: off) */
+	return end != setting && seconds > 0.0 ? seconds : 0.0;
+}
+
+uint64_t xgpu_hang_wait_ns(double limit, double stalled_for, uint64_t stall_ns)
+{
+	double remaining_ns;
+
+	if (!(limit > 0.0))
+		return stall_ns;
+	remaining_ns = (limit - stalled_for) * 1e9;
+	/* (a limit passed, or a time that is not a number: the least) */
+	if (!(remaining_ns >= 1e6))
+		return stall_ns < 1000000ull ? stall_ns : 1000000ull;
+	if (remaining_ns >= (double)stall_ns)
+		return stall_ns;
+	return (uint64_t)remaining_ns;
+}
+
+int xgpu_hang_expired(double limit, double stalled_for)
+{
+	return limit > 0.0 && stalled_for >= limit;
+}
+
+void xgpu_hang_watch_idle(struct xgpu_hang_watch *watch)
+{
+	watch->waiting = 0;
+	watch->flagged = 0;
+}
+
+void xgpu_hang_watch_wait(struct xgpu_hang_watch *watch, double now, uint64_t next)
+{
+	if (!(watch->limit > 0.0))
+		return;
+	/* (a wait for the next submission, the GPU not having finished one in between, goes on with the count) */
+	if (!watch->waiting)
+		watch->progressed = now;
+	watch->waiting = next;
+}
+
+void xgpu_hang_watch_finished(struct xgpu_hang_watch *watch, double now)
+{
+	if (!(watch->limit > 0.0))
+		return;
+	watch->progressed = now;
+	watch->flagged = 0;
+}
+
+int xgpu_hang_watch_timeout(struct xgpu_hang_watch *watch, double now)
+{
+	if (!xgpu_hang_expired(watch->limit, now - watch->progressed))
+		return XGPU_HANG_NONE;
+	if (!watch->flagged)
+	{
+		watch->flagged = 1;
+		watch->flagged_at = now;
+		return XGPU_HANG_FLAG;
+	}
+	/* (a render thread that is waiting takes the flag up at its next look, a quarter of a second at most: one
+	that has not for the grace is not looking, whether it is in a call into the driver or in a wait that does
+	not return) */
+	return now - watch->flagged_at >= XGPU_HANG_GRACE ? XGPU_HANG_REPORT : XGPU_HANG_NONE;
+}

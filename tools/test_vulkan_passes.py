@@ -57,7 +57,7 @@ def test_vulkan_passes(tmp_path, source):
         f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
         f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests" / source), "-o", str(binary), "-ldl", "-lm", "-pthread",
     ], check=True)
-    run = subprocess.run([str(binary)], capture_output=True, text=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
     assert run.returncode == 0, run.stdout + run.stderr
 
 
@@ -619,3 +619,62 @@ def test_device_fault_extensions_are_each_added_once_and_guarded():
         assert body.count(f"extensions[extension_count++] = {name};") == 1, name
         add = body[:body.index(f"extensions[extension_count++] = {name};")]
         assert f"if ({flag} " in add[add.rindex("\n\tif ("):] or f"if (fault && available_fault" in add[-200:], name
+
+
+def test_hang_watch_wiring():
+    """The wiring around the logic fault_test.c, passes_test.c and the race test run: serial_wait waits only through
+    serial_wait_step; the limit is read once where the device is made (hang_settings_read), not lazily from two threads;
+    and the watcher's count is the xgpu_hang_watch_* ones."""
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+
+    def body(signature):
+        part = text[text.index(signature):]
+        return part[:part.index("\n}\n")]
+    wait = body("static void serial_wait(uint64_t serial)")
+    assert "vkWaitSemaphores(" not in wait
+    assert wait.count("serial_wait_step(&info, serial, limit, &progress, &progressed)") == 2
+    assert "double limit = vk.hang_limit;" in wait
+    assert text.count("hang_settings_read();") == 1 and "\thang_settings_read();" in body("static int device_make(")
+    watcher = body("static void *watcher_main(")
+    for call in ("xgpu_hang_watch_idle(&hang)", "xgpu_hang_watch_wait(&hang,", "xgpu_hang_watch_finished(&hang, now)",
+                 "xgpu_hang_watch_timeout(&hang, now)", "hang_lost(next,"):
+        assert call in watcher, call
+    readme = (ROOT / "port/linux/vulkan/README.md").read_text()
+    assert "`HALO_VULKAN_HANG_SECONDS=<s>`" in readme
+
+
+def test_hang_report_races(tmp_path):
+    """HALO_VULKAN_HANG_SECONDS' report made off the render thread, built with ThreadSanitizer
+    (port/linux/vulkan/tests/hang_race_test.c, over passes_test.c's fake device): while the render thread records,
+    submits and moves to the next frame, two threads report at once. Any race ThreadSanitizer sees, or a second report,
+    fails it."""
+    if not sys.platform.startswith("linux"):
+        pytest.skip("needs Linux")
+    candidates = [ROOT / f"build/{name}/third_party/vulkan-headers" for name in ("linux_x86_64", "linux_arm64")]
+    headers = next((path for path in candidates + [Path("/usr/include")]
+                    if (path / "vulkan/vulkan_core.h").exists()), None)
+    if headers is None:
+        pytest.skip("needs Vulkan headers (configure.py fetches them for the Linux build)")
+    probe = tmp_path / "probe.c"
+    probe.write_text("int main(void) { return 0; }\n")
+
+    def sanitizes(compiler):
+        built = subprocess.run([compiler, "-fsanitize=thread", str(probe), "-o", str(tmp_path / "probe")],
+                               capture_output=True)
+        return not built.returncode and not subprocess.run([str(tmp_path / "probe")], capture_output=True).returncode
+    # (the first clang whose ThreadSanitizer builds and runs: a toolchain ahead on PATH may have no sanitizer libraries)
+    cc = next((path for path in dict.fromkeys(filter(None, (shutil.which("clang"), "/usr/bin/clang")))
+               if Path(path).exists() and sanitizes(path)), None)
+    if cc is None:
+        pytest.skip("needs clang with ThreadSanitizer")
+    binary = tmp_path / "hang_race"
+    subprocess.run([
+        cc, "-std=gnu11", "-O1", "-g", "-fsanitize=thread", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        f"-I{host_platform(tmp_path)}", f"-I{headers}", f"-I{ROOT / 'port/android/host'}", f"-I{ROOT / 'port/android/include'}",
+        f"-I{ROOT / 'port/linux/src'}", str(ROOT / "port/linux/vulkan/tests/hang_race_test.c"), "-o", str(binary), "-ldl", "-lm",
+        "-pthread",
+    ], check=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120,
+                         env={**os.environ, "TSAN_OPTIONS": "halt_on_error=1:exitcode=66"})
+    assert run.returncode == 0 and "ThreadSanitizer" not in run.stderr, run.stdout + run.stderr
+    assert "one report" in run.stdout
