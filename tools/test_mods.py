@@ -328,3 +328,32 @@ def test_models(game, tmp_path):
     assert "its markers are not the map's" in lines, lines
     assert "its nodes are not the map's" in lines, lines
     assert "1 models from their files (1 new), 0 given back, 2 left out" in lines, lines
+    # (no rig beside them: nothing of rigs)
+    assert "with their rigs" not in lines, lines
+
+
+def rig_file(tags: MapTags, name: str, source: str = "") -> bytes:
+    """A rig of the map's model `name` (docs/mods.md, Rigs): a helper bone on its first node, turned by half its
+    second node's rotation (that node, or `source`, a name the model may not have)."""
+    import json
+    names = [node[:32].split(b"\0")[0].decode() for _, node in tags.block(tags.find(b"mode", name), 0xB8, 0x9C)]
+    rig = {"version": 1,
+           "bones": [{"name": "test helper", "parent": names[0], "bind": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.1]}],
+           "helpers": [{"bone": "test helper", "type": "copy_rotation", "source": source or names[1],
+                        "fraction": 0.5}]}
+    return json.dumps(rig).encode()
+
+
+def test_model_rigs(game, tmp_path):
+    # a model's rig beside it is taken; a rig naming a node the model has not is left out, and its model plays
+    # without it
+    data, saves = folders(tmp_path)
+    tags = MapTags(MAPS / "bloodgulch.map")
+    write_mod(data, {f"{FP_MODEL}.gbxmodel": model_file(tags, FP_MODEL, gbxmodel=True),
+                     f"{FP_MODEL}.rig.json": rig_file(tags, FP_MODEL),
+                     f"{MODEL}.gbxmodel": model_file(tags, MODEL, gbxmodel=True),
+                     f"{MODEL}.rig.json": rig_file(tags, MODEL, source="bip01 nobody")})
+    lines = run_game(game, data, saves)
+    assert "2 models from their files (2 new), 0 given back, 0 left out" in lines, lines
+    assert "mods: 1 of the models with their rigs, 1 rigs left out" in lines, lines
+    assert "\"source\" names no node or helper" in lines, lines
