@@ -30,6 +30,7 @@ lights' cells' upload put aside before a draw that reads them).
 */
 
 #include "../xgpu_vulkan.c"
+#include "../xgpu_vulkan_fault.c"
 #include "../xgpu_vulkan_gpu.c"
 #include "../xgpu_vulkan_post.c"
 #include "../xgpu_vulkan_post_shaders.c"
@@ -37,6 +38,7 @@ lights' cells' upload put aside before a draw that reads them).
 #include "../xgpu_vulkan_world_ao.c"
 #include "../xgpu_vulkan_rt.c"
 #include <assert.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <unistd.h>
 
@@ -326,16 +328,37 @@ static void VKAPI_CALL fake_end_query(VkCommandBuffer command, VkQueryPool pool,
 /* (debug.pass_times: never) */
 int host_pass_times;
 
+/* the error lines said, and where a fatal one returns to (a test that expects it) */
+#define LOGGED_LINES 64
+static char logged_lines[LOGGED_LINES][320];
+static unsigned int logged_count;
+static jmp_buf fatal_jump;
+static int fatal_armed, fatals;
+
 void host_logf(int priority, const char *format, ...)
 {
-	(void)format;
+	va_list arguments;
+
 	if (priority == HOST_LOG_ERROR)
+	{
 		capability_errors++;
+		va_start(arguments, format);
+		vsnprintf(logged_lines[logged_count < LOGGED_LINES ? logged_count : LOGGED_LINES - 1],
+			sizeof(logged_lines[0]), format, arguments);
+		va_end(arguments);
+		if (logged_count < LOGGED_LINES)
+			logged_count++;
+	}
 }
 
 void host_fatal(const char *format, ...)
 {
 	(void)format;
+	if (fatal_armed)
+	{
+		fatals++;
+		longjmp(fatal_jump, 1);
+	}
 	abort();
 }
 
@@ -4790,6 +4813,663 @@ static void transfers_test(void)
 	memset(&aside_other_depth, 0, sizeof(aside_other_depth));
 }
 
+/* ---------- a lost device's report, through check() over a fake device */
+
+static uint64_t lost_passed;
+static unsigned int lost_checkpoint_total, lost_fault_calls;
+static VkDeviceSize lost_marker_calls[4][2];
+static int lost_marker_count;
+static uint32_t lost_marker_words[2];
+
+static VkResult VKAPI_CALL lost_counter(VkDevice device, VkSemaphore semaphore, uint64_t *value)
+{
+	(void)device; (void)semaphore;
+	*value = lost_passed;
+	return VK_SUCCESS;
+}
+
+/* (a driver's: a first call for the counts, the vendor binary asked for, a second that must ask for none) */
+static VkResult VKAPI_CALL lost_fault_info(VkDevice device, VkDeviceFaultCountsEXT *counts, VkDeviceFaultInfoEXT *info)
+{
+	(void)device;
+	lost_fault_calls++;
+	if (!info)
+	{
+		counts->addressInfoCount = 40;
+		counts->vendorInfoCount = 40;
+		counts->vendorBinarySize = 4096;
+		return VK_SUCCESS;
+	}
+	assert(counts->vendorBinarySize == 0);
+	assert(counts->addressInfoCount <= 16 && counts->vendorInfoCount <= 16);
+	snprintf(info->description, sizeof(info->description), "fake page fault");
+	info->pAddressInfos[0].reportedAddress = 0xdead0000ull;
+	info->pAddressInfos[0].addressPrecision = 16;
+	info->pAddressInfos[0].addressType = VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT;
+	snprintf(info->pVendorInfos[0].description, sizeof(info->pVendorInfos[0].description), "fake vendor note");
+	info->pVendorInfos[0].vendorFaultCode = 7;
+	info->pVendorInfos[0].vendorFaultData = 9;
+	/* (a driver's record that fills its description to the end, with no NUL) */
+	memset(info->pVendorInfos[1].description, 'v', sizeof(info->pVendorInfos[1].description));
+	return VK_SUCCESS;
+}
+
+/* (a driver's: twenty checkpoints, never more written than asked for) */
+static void VKAPI_CALL lost_checkpoint_data(VkQueue queue, uint32_t *count, VkCheckpointDataNV *data)
+{
+	uint32_t index, total = 20;
+
+	(void)queue;
+	if (!data)
+	{
+		*count = total;
+		return;
+	}
+	for (index = 0; index < *count && index < total; index++)
+	{
+		assert(data[index].sType == VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV);
+		data[index].pCheckpointMarker = (void *)(uintptr_t)xgpu_fault_marker(0x12345, index % 3);
+		data[index].stage = index == 0 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	}
+	lost_checkpoint_total = *count < total ? *count : total;
+}
+
+static void VKAPI_CALL lost_write_marker(VkCommandBuffer commands, VkPipelineStageFlagBits stage, VkBuffer buffer,
+	VkDeviceSize offset, uint32_t marker)
+{
+	(void)commands; (void)buffer;
+	assert(lost_marker_count < 4);
+	lost_marker_calls[lost_marker_count][0] = (VkDeviceSize)stage;
+	lost_marker_calls[lost_marker_count][1] = offset;
+	lost_marker_count++;
+	(void)marker;
+}
+
+/* (HALO_VULKAN_TEST_DEVICE_LOST's dispatch, and the markers' buffer, over the fake device) */
+static int lost_dispatches, lost_layouts;
+static unsigned char lost_marker_memory[64];
+static int lost_no_checkpoint_data, lost_buffers_asked, lost_buffer_fails;
+
+static VkResult VKAPI_CALL lost_layout(VkDevice device, const VkPipelineLayoutCreateInfo *info,
+	const VkAllocationCallbacks *allocator, VkPipelineLayout *layout)
+{
+	(void)device; (void)info; (void)allocator;
+	*layout = (VkPipelineLayout)(uintptr_t)(900 + lost_layouts++);
+	return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL lost_compute(VkDevice device, VkPipelineCache cache, uint32_t count,
+	const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *allocator, VkPipeline *pipelines)
+{
+	(void)device; (void)cache; (void)allocator;
+	assert(count == 1 && infos[0].stage.module && infos[0].layout);
+	pipelines[0] = (VkPipeline)(uintptr_t)0x950;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL lost_destroy_layout(VkDevice device, VkPipelineLayout layout, const VkAllocationCallbacks *allocator)
+{
+	(void)device; (void)layout; (void)allocator;
+}
+
+static void VKAPI_CALL lost_destroy_module(VkDevice device, VkShaderModule module, const VkAllocationCallbacks *allocator)
+{
+	(void)device; (void)module; (void)allocator;
+}
+
+static void VKAPI_CALL lost_bind_pipeline(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline)
+{
+	(void)commands;
+	assert(point == VK_PIPELINE_BIND_POINT_COMPUTE && pipeline == (VkPipeline)(uintptr_t)0x950);
+}
+
+static void VKAPI_CALL lost_dispatch(VkCommandBuffer commands, uint32_t x, uint32_t y, uint32_t z)
+{
+	(void)commands;
+	assert(x == 1 && y == 1 && z == 1);
+	lost_dispatches++;
+}
+
+static VkResult VKAPI_CALL lost_create_buffer(VkDevice device, const VkBufferCreateInfo *info,
+	const VkAllocationCallbacks *allocator, VkBuffer *buffer)
+{
+	(void)device; (void)allocator;
+	assert(info->size == 16);
+	lost_buffers_asked++;
+	if (lost_buffer_fails)
+		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	*buffer = (VkBuffer)(uintptr_t)0x960;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL lost_buffer_requirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements *requirements)
+{
+	(void)device; (void)buffer;
+	requirements->size = 16;
+	requirements->alignment = 16;
+	requirements->memoryTypeBits = 1;
+}
+
+static VkResult VKAPI_CALL lost_allocate(VkDevice device, const VkMemoryAllocateInfo *info,
+	const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+	(void)device; (void)info; (void)allocator;
+	*memory = (VkDeviceMemory)(uintptr_t)0x970;
+	return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL lost_bind_buffer(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
+{
+	(void)device; (void)buffer; (void)memory; (void)offset;
+	return VK_SUCCESS;
+}
+
+/* (memory as a driver maps it: what was there before) */
+static VkResult VKAPI_CALL lost_map(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+	VkMemoryMapFlags flags, void **mapped)
+{
+	(void)device; (void)memory; (void)offset; (void)size; (void)flags;
+	memset(lost_marker_memory, 0xa5, sizeof(lost_marker_memory));
+	*mapped = lost_marker_memory;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL lost_set_checkpoint(VkCommandBuffer commands, const void *marker)
+{
+	(void)commands; (void)marker;
+}
+
+/* (the device's functions by name; vkGetQueueCheckpointDataNV missing where lost_no_checkpoint_data) */
+static PFN_vkVoidFunction VKAPI_CALL lost_proc(VkDevice device, const char *name)
+{
+	(void)device;
+	if (!strcmp(name, "vkGetDeviceFaultInfoEXT"))
+		return (PFN_vkVoidFunction)lost_fault_info;
+	if (!strcmp(name, "vkCmdWriteBufferMarkerAMD"))
+		return (PFN_vkVoidFunction)lost_write_marker;
+	if (!strcmp(name, "vkCmdSetCheckpointNV"))
+		return (PFN_vkVoidFunction)lost_set_checkpoint;
+	if (!strcmp(name, "vkGetQueueCheckpointDataNV") && !lost_no_checkpoint_data)
+		return (PFN_vkVoidFunction)lost_checkpoint_data;
+	return NULL;
+}
+
+static int lost_line_count(const char *part)
+{
+	unsigned int index;
+	int found = 0;
+
+	for (index = 0; index < logged_count; index++)
+		if (strstr(logged_lines[index], part))
+			found++;
+	return found;
+}
+
+static int lost_line_index(const char *part)
+{
+	unsigned int index;
+
+	for (index = 0; index < logged_count; index++)
+		if (strstr(logged_lines[index], part))
+			return (int)index;
+	return -1;
+}
+
+static int lost_check(void)
+{
+	logged_count = 0;
+	fatals = 0;
+	fatal_armed = 1;
+	if (setjmp(fatal_jump))
+	{
+		fatal_armed = 0;
+		return -1000;
+	}
+	(void)check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit");
+	fatal_armed = 0;
+	return 0;
+}
+
+static void device_lost_test(void)
+{
+	VkCommandBuffer commands = (VkCommandBuffer)(uintptr_t)0x10;
+	uint32_t index;
+
+	reset();
+	vk.device = (VkDevice)(uintptr_t)0x20;
+	vk.timeline = (VkSemaphore)(uintptr_t)0x30;
+	vkGetSemaphoreCounterValue = lost_counter;
+
+	/* a device lost before it was made (no timeline, nor function yet): said, not crashed on */
+	{
+		VkSemaphore timeline = vk.timeline;
+		PFN_vkGetSemaphoreCounterValue function = vkGetSemaphoreCounterValue;
+
+		vk.timeline = VK_NULL_HANDLE;
+		assert(lost_check() == -1000 && fatals == 1 && lost_line_count("lost before it was made") == 1);
+		vk.lost.reporting = 0;
+		vk.timeline = timeline;
+		vkGetSemaphoreCounterValue = NULL;
+		assert(lost_check() == -1000 && fatals == 1 && lost_line_count("lost before it was made") == 1);
+		vk.lost.reporting = 0;
+		vkGetSemaphoreCounterValue = function;
+		vk.device = NULL;
+		assert(lost_check() == -1000 && lost_line_count("lost before it was made") == 1);
+		vk.device = (VkDevice)(uintptr_t)0x20;
+		vk.lost.reporting = 0;
+	}
+
+	/* the submissions 4 to 6 recorded, 3 and before passed; 4's work is named, with a repeat, and
+	submission 0x12345's (the markers') too, in a slot of its own */
+	vk.serial = 6;
+	/* (the driver's timeline ahead of what was last read: the report asks it) */
+	lost_passed = 3;
+	vk.completed = 1;
+	for (index = 3; index <= 6; index++)
+	{
+		vk.slots[index % SLOTS].serial = index;
+		vk.slots[index % SLOTS].frame = 100 + index;
+	}
+	vk.slots[0].serial = 0x12345;
+	vk.recording = 1;
+	vk.slot = &vk.slots[4 % SLOTS];
+	/* (slot_work: a name once, again at once (the same number, counted twice), another, the first again) */
+	assert(slot_work("alpha") == 0 && slot_work("alpha") == 0 && vk.slots[4].work_times[0] == 2);
+	assert(slot_work("beta") == 1 && slot_work("alpha") == 2 && vk.slots[4].work_count == 3);
+	assert(slot_work(NULL) == XGPU_FAULT_UNNAMED);
+	vk.slot = &vk.slots[0];
+	assert(slot_work("one") == 0 && slot_work("two") == 1 && slot_work("three") == 2);
+	vk.recording = 0;
+
+	/* the device's fault, checkpoints and markers: the markers' words as the GPU last wrote them */
+	vk.lost.fault_info = lost_fault_info;
+	vk.lost.checkpoint_data = lost_checkpoint_data;
+	vk.lost.markers_mapped = lost_marker_words;
+	lost_marker_words[0] = xgpu_fault_marker(0x12345, 1);
+	lost_marker_words[1] = xgpu_fault_marker(0x12345, 3);
+	assert(lost_check() == -1000 && fatals == 1);
+	assert(lost_line_index("VK_ERROR_DEVICE_LOST") == 0);
+	assert(lost_line_count("the device was lost: submission 6 recorded or being recorded, 3 passed") == 1);
+	/* the markers: begun, then done, by name (a serial wider than 16 bits), the done one past the work list */
+	assert(lost_line_count("the last step begun: two (submission 74565); every command before it finished: "
+		"work 3 of submission 74565") == 1);
+	/* the checkpoints, at most sixteen */
+	assert(lost_line_count("the device's checkpoints:") == 16 && lost_checkpoint_total == 16);
+	assert(lost_line_count("the last step begun: one (submission 74565)") == 1);
+	/* the fault: its description, its address and vendor, the vendor binary not asked for */
+	assert(lost_fault_calls == 2 && lost_line_count("the device's fault: fake page fault") == 1);
+	assert(lost_line_count("address 0xdead0000") == 1 && lost_line_count("fake vendor note (code 0x7, data 0x9)") == 1);
+	/* (a vendor record's description with no NUL is cut where the array ends) */
+	{
+		char full[VK_MAX_DESCRIPTION_SIZE + 64];
+
+		memset(full, 'v', sizeof(full));
+		full[sizeof(((VkDeviceFaultVendorInfoEXT *)0)->description) - 1] = 0;
+		assert(lost_line_count(full) == 1);
+		full[sizeof(((VkDeviceFaultVendorInfoEXT *)0)->description) - 1] = 'v';
+		full[sizeof(((VkDeviceFaultVendorInfoEXT *)0)->description)] = 0;
+		assert(lost_line_count(full) == 0);
+	}
+	/* the named work of submissions 4 to 6 (not 3, which the GPU passed), in order, once each */
+	assert(lost_line_count("serial 3's work") == 0);
+	assert(lost_line_count("serial 4's work: alpha x2, beta, alpha (0 more not named)") == 1);
+	assert(lost_line_count("serial 5's work: none named") == 1 && lost_line_count("serial 6's work: none named") == 1);
+	assert(lost_line_index("serial 4's work") < lost_line_index("serial 5's work") &&
+		lost_line_index("serial 5's work") < lost_line_index("serial 6's work"));
+
+	/* a loss another thread meets while this one reports, or later: not reported again, the game still ended */
+	assert(lost_check() == -1000 && fatals == 1 && lost_line_count("the device was lost: submission") == 0 &&
+		lost_line_count("serial 4's work") == 0);
+
+	/* the markers written for the named work: the top of the pipe at 0, the bottom at 4, none for a work
+	with no name (the marker words themselves are the GPU's) */
+	vk.lost.reporting = 0;
+	vk.lost.write_marker = lost_write_marker;
+	vk.recording = 1;
+	vk.slot = &vk.slots[5 % SLOTS];
+	lost_marker_count = 0;
+	xgpu_vulkan_work_timed(commands, "gamma", 0);
+	assert(lost_marker_count == 2);
+	assert(lost_marker_calls[0][0] == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && lost_marker_calls[0][1] == 0);
+	assert(lost_marker_calls[1][0] == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT && lost_marker_calls[1][1] == 4);
+	xgpu_vulkan_work_timed(commands, NULL, 0);
+	assert(lost_marker_count == 2);
+	/* named work past the submission's list (its name dropped) still gets its marker, of no named work */
+	vk.slots[5].work_count = SLOT_WORKS;
+	vk.slots[5].works_dropped = 0;
+	xgpu_vulkan_work_timed(commands, "delta", 0);
+	assert(vk.slots[5].works_dropped == 1 && lost_marker_count == 4);
+	vk.recording = 0;
+
+	/* the markers' buffer made at the first marker: host memory, zeroed (what the driver's map held before is
+	not read as a step), made once */
+	reset();
+	vk.device = (VkDevice)(uintptr_t)0x20;
+	vk.memory_properties.memoryTypeCount = 1;
+	vk.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+	vk.memory_properties.memoryHeapCount = 1;
+	vk.memory_properties.memoryHeaps[0].size = 1u << 30;
+	vkCreateBuffer = lost_create_buffer;
+	vkGetBufferMemoryRequirements = lost_buffer_requirements;
+	vkAllocateMemory = lost_allocate;
+	vkBindBufferMemory = lost_bind_buffer;
+	vkMapMemory = lost_map;
+	vk.lost.write_marker = lost_write_marker;
+	vk.slot = &vk.slots[1];
+	lost_marker_count = 0;
+	xgpu_vulkan_work_timed(commands, "epsilon", 0);
+	assert(lost_marker_count == 2 && vk.lost.markers_mapped == (volatile uint32_t *)lost_marker_memory);
+	assert(vk.lost.markers_mapped[0] == 0 && vk.lost.markers_mapped[1] == 0 && vk.lost.markers_mapped[2] == 0 &&
+		vk.lost.markers_mapped[3] == 0 && lost_marker_memory[16] == 0xa5);
+	lost_marker_memory[0] = 7;
+	lost_buffers_asked = 0;
+	xgpu_vulkan_work_timed(commands, "zeta", 0);
+	assert(lost_marker_count == 4 && lost_marker_memory[0] == 7 && lost_buffers_asked == 0);
+	/* a buffer that cannot be made: no markers from then on, and it is not asked for again at each named work */
+	vk.lost.markers_mapped = NULL;
+	lost_buffer_fails = 1;
+	lost_buffers_asked = 0;
+	xgpu_vulkan_work_timed(commands, "eta", 0);
+	xgpu_vulkan_work_timed(commands, "theta", 0);
+	assert(lost_buffers_asked == 1 && lost_marker_count == 4 && !vk.lost.write_marker);
+	lost_buffer_fails = 0;
+	vk.recording = 0;
+
+	/* HALO_VULKAN_TEST_DEVICE_LOST: from the n-th submission (above 0), only on a device with buffer addresses */
+	assert(lost_test_from("150", VK_TRUE) == 150 && lost_test_from("1", VK_TRUE) == 1);
+	assert(lost_test_from("150", VK_FALSE) == 0 && lost_test_from(NULL, VK_TRUE) == 0);
+	assert(lost_test_from("0", VK_TRUE) == 0 && lost_test_from("-3", VK_TRUE) == 0 && lost_test_from("", VK_TRUE) == 0);
+	/* its dispatch recorded once, into the n-th submission or the first after it, named as work; not before */
+	reset();
+	vk.device = (VkDevice)(uintptr_t)0x20;
+	vkCreateShaderModule = fake_shader_module;
+	vkCreatePipelineLayout = lost_layout;
+	vkCreateComputePipelines = lost_compute;
+	vkDestroyPipelineLayout = lost_destroy_layout;
+	vkDestroyShaderModule = lost_destroy_module;
+	vkCmdBindPipeline = lost_bind_pipeline;
+	vkCmdDispatch = lost_dispatch;
+	memset(&lost_test, 0, sizeof(lost_test));
+	lost_test.from = 5;
+	vk.lost.test_addresses = 1;
+	vk.slot = &vk.slots[1];
+	lost_dispatches = 0;
+	for (vk.serial = 3; vk.serial <= 8; vk.serial++)
+	{
+		vk.slot = &vk.slots[vk.serial % SLOTS];
+		lost_test_record(commands);
+		assert(lost_dispatches == (vk.serial >= 5 ? 1 : 0));
+	}
+	assert(vk.slots[5].work_count == 1 && strstr(vk.slots[5].works[0], "the test device loss's dispatch"));
+	/* without the device's buffer addresses, nothing */
+	memset(&lost_test, 0, sizeof(lost_test));
+	lost_test.from = 5;
+	vk.lost.test_addresses = 0;
+	lost_dispatches = 0;
+	lost_test_record(commands);
+	assert(lost_dispatches == 0);
+	memset(&lost_test, 0, sizeof(lost_test));
+	vk.recording = 0;
+	/* and through submit, which records it into the main commands before they end: once, into the first submission
+	from the n-th, not the ones before */
+	reset();
+	vk.device = (VkDevice)(uintptr_t)0x20;
+	vkEndCommandBuffer = window_end_commands;
+	vkQueueSubmit = window_submit;
+	lost_test.from = 13;
+	vk.lost.test_addresses = 1;
+	lost_dispatches = 0;
+	for (index = 0; index < 4; index++)
+	{
+		vk.recording = 1;
+		vk.slot = &vk.slots[vk.serial % SLOTS];
+		vk.slot->main = commands;
+		(void)xgpu_vulkan_fence();
+		assert(lost_dispatches == (vk.serial >= 14 ? 1 : 0));
+	}
+	assert(vk.serial == 15 && lost_test.done);
+	memset(&lost_test, 0, sizeof(lost_test));
+	vk.recording = 0;
+
+	/* the functions of what was enabled, and only those; a device's checkpoints with both of theirs or neither */
+	reset();
+	vkGetDeviceProcAddr = lost_proc;
+	lost_no_checkpoint_data = 0;
+	lost_functions_load(1, 1, 1);
+	assert(vk.lost.fault_info == lost_fault_info && vk.lost.write_marker == lost_write_marker);
+	assert(vk.lost.set_checkpoint == lost_set_checkpoint && vk.lost.checkpoint_data == lost_checkpoint_data);
+	memset(&vk.lost, 0, sizeof(vk.lost));
+	lost_functions_load(0, 0, 0);
+	assert(!vk.lost.fault_info && !vk.lost.write_marker && !vk.lost.set_checkpoint && !vk.lost.checkpoint_data);
+	lost_no_checkpoint_data = 1;
+	lost_functions_load(0, 0, 1);
+	assert(!vk.lost.set_checkpoint && !vk.lost.checkpoint_data);
+	lost_no_checkpoint_data = 0;
+	memset(&vk.lost, 0, sizeof(vk.lost));
+	reset();
+}
+
+
+/* ---------- device_make's pNext chains, over a fake physical device */
+
+#define MADE_STRUCTURES 64
+static const char *made_extensions[32];
+static unsigned int made_extension_total;
+static VkStructureType made_types[MADE_STRUCTURES];
+static unsigned int made_count, made_extension_count, made_asked_count;
+static const char *made_names[48];
+static int made_cycle, made_duplicates, made_asked_duplicates, made_asked_cycle;
+static VkBool32 made_fault_available, made_fault_enabled, made_addresses_enabled;
+static VkStructureType made_asked_types[MADE_STRUCTURES];
+
+/* the structures chained from first: their number, each type once, and the chain's end (a cycle: not) */
+static unsigned int made_walk(const void *first, VkStructureType *types, int *duplicates, int *cycle)
+{
+	const VkBaseInStructure *node;
+	unsigned int count = 0, other;
+
+	*duplicates = *cycle = 0;
+	for (node = (const VkBaseInStructure *)first; node; node = node->pNext)
+	{
+		if (count == MADE_STRUCTURES)
+		{
+			*cycle = 1;
+			break;
+		}
+		for (other = 0; other < count; other++)
+			if (types[other] == node->sType)
+				*duplicates = 1;
+		types[count++] = node->sType;
+	}
+	return count;
+}
+
+static int made_has(const VkStructureType *types, unsigned int count, VkStructureType type)
+{
+	unsigned int index;
+
+	for (index = 0; index < count; index++)
+		if (types[index] == type)
+			return 1;
+	return 0;
+}
+
+static VkResult VKAPI_CALL made_enumerate(VkPhysicalDevice physical, const char *layer, uint32_t *count,
+	VkExtensionProperties *properties)
+{
+	uint32_t index;
+
+	(void)physical; (void)layer;
+	if (properties)
+		for (index = 0; index < *count && index < made_extension_total; index++)
+		{
+			memset(&properties[index], 0, sizeof(properties[index]));
+			snprintf(properties[index].extensionName, sizeof(properties[index].extensionName), "%s",
+				made_extensions[index]);
+		}
+	*count = made_extension_total;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL made_features(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *features)
+{
+	VkBaseOutStructure *node;
+
+	(void)physical;
+	made_asked_count = made_walk(features, made_asked_types, &made_asked_duplicates, &made_asked_cycle);
+	if (made_asked_cycle)
+		return;
+	features->features.occlusionQueryPrecise = VK_TRUE;
+	for (node = (VkBaseOutStructure *)features->pNext; node; node = node->pNext)
+	{
+		if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+		{
+			VkPhysicalDeviceVulkan12Features *features12 = (VkPhysicalDeviceVulkan12Features *)node;
+
+			features12->timelineSemaphore = features12->hostQueryReset = VK_TRUE;
+			features12->bufferDeviceAddress = VK_TRUE;
+			features12->shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		}
+		else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
+			((VkPhysicalDeviceVulkan13Features *)node)->dynamicRendering = VK_TRUE;
+		else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+			((VkPhysicalDeviceFaultFeaturesEXT *)node)->deviceFault = made_fault_available;
+		else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR)
+			((VkPhysicalDeviceAccelerationStructureFeaturesKHR *)node)->accelerationStructure = VK_TRUE;
+		else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+			((VkPhysicalDeviceRayQueryFeaturesKHR *)node)->rayQuery = VK_TRUE;
+	}
+}
+
+static void VKAPI_CALL made_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *properties)
+{
+	(void)physical; (void)properties;
+}
+
+/* (the device is not made: the call is refused, after what it was asked for is taken) */
+static VkResult made_create(PFN_vkGetInstanceProcAddr proc, VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
+	const VkAllocationCallbacks *allocator, VkDevice *device)
+{
+	const VkBaseInStructure *node;
+	uint32_t index;
+
+	(void)proc; (void)physical; (void)allocator; (void)device;
+	made_count = made_walk(info->pNext, made_types, &made_duplicates, &made_cycle);
+	made_extension_count = info->enabledExtensionCount;
+	for (index = 0; index < info->enabledExtensionCount && index < 48; index++)
+		made_names[index] = info->ppEnabledExtensionNames[index];
+	made_fault_enabled = made_addresses_enabled = VK_FALSE;
+	for (node = (const VkBaseInStructure *)info->pNext; node && !made_cycle; node = node->pNext)
+	{
+		if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+			made_fault_enabled = ((const VkPhysicalDeviceFaultFeaturesEXT *)node)->deviceFault;
+		else if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES)
+			made_addresses_enabled = ((const VkPhysicalDeviceBufferDeviceAddressFeatures *)node)->bufferDeviceAddress;
+	}
+	return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static unsigned int made_name_count(const char *name)
+{
+	unsigned int index, count = 0;
+
+	for (index = 0; index < made_extension_count && index < 48; index++)
+		count += !strcmp(made_names[index], name);
+	return count;
+}
+
+/* device_make over a device with the given extensions, its fault feature and vendor, under the settings */
+static void made_run(const char **extensions, unsigned int extension_total, VkBool32 fault_feature, uint32_t vendor,
+	const char *fault_setting, const char *lost_setting)
+{
+	struct xgpu_vulkan_options options;
+
+	memset(&options, 0, sizeof(options));
+	options.create_device = made_create;
+	memcpy(made_extensions, extensions, extension_total * sizeof(*extensions));
+	made_extension_total = extension_total;
+	made_fault_available = fault_feature;
+	made_count = made_asked_count = made_extension_count = 0;
+	made_cycle = made_duplicates = made_asked_cycle = made_asked_duplicates = 0;
+	if (fault_setting)
+		setenv("HALO_VULKAN_DEVICE_FAULT", fault_setting, 1);
+	else
+		unsetenv("HALO_VULKAN_DEVICE_FAULT");
+	if (lost_setting)
+		setenv("HALO_VULKAN_TEST_DEVICE_LOST", lost_setting, 1);
+	else
+		unsetenv("HALO_VULKAN_TEST_DEVICE_LOST");
+	reset();
+	vk.physical = (VkPhysicalDevice)(uintptr_t)0x40;
+	vk.properties.vendorID = vendor;
+	vk.properties.deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+	vkEnumerateDeviceExtensionProperties = made_enumerate;
+	vkGetPhysicalDeviceFeatures2 = made_features;
+	vkGetPhysicalDeviceProperties2 = made_properties;
+	vkGetPhysicalDeviceFormatProperties = fake_format_properties;
+	depth24_features = depth32_features = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+	assert(!device_make(&options));
+	unsetenv("HALO_VULKAN_DEVICE_FAULT");
+	unsetenv("HALO_VULKAN_TEST_DEVICE_LOST");
+	/* whatever the device, the chains are lists: no structure twice, no cycle, in the query or the device */
+	assert(!made_asked_cycle && !made_asked_duplicates && !made_cycle && !made_duplicates && made_count > 0);
+}
+
+static void device_make_chain_test(void)
+{
+	static const char *none[] = { "VK_KHR_swapchain" };
+	static const char *fault_only[] = { "VK_EXT_device_fault" };
+	static const char *both[] = { "VK_EXT_device_fault", "VK_AMD_buffer_marker", "VK_NV_device_diagnostic_checkpoints" };
+	static const char *rays[] = { "VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations" };
+	const VkStructureType fault_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+	const VkStructureType address_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+	unsigned int chained;
+
+	/* the report's description wanted by default, and the device's fault feature enabled with it, once, with its extension */
+	made_run(fault_only, 1, VK_TRUE, 0x1002, NULL, NULL);
+	assert(made_has(made_asked_types, made_asked_count, fault_type) && made_has(made_types, made_count, fault_type));
+	assert(made_fault_enabled && made_name_count("VK_EXT_device_fault") == 1);
+	assert(made_name_count("VK_AMD_buffer_marker") == 0 && made_name_count("VK_NV_device_diagnostic_checkpoints") == 0);
+	assert(!made_has(made_types, made_count, address_type));
+	/* the extension without the feature: neither the structure nor the name (and the feature asked of the driver) */
+	made_run(fault_only, 1, VK_FALSE, 0x1002, NULL, NULL);
+	assert(made_has(made_asked_types, made_asked_count, fault_type));
+	assert(!made_has(made_types, made_count, fault_type) && !made_fault_enabled && made_name_count("VK_EXT_device_fault") == 0);
+	/* no extension, nothing of it asked or enabled */
+	made_run(none, 1, VK_TRUE, 0x1002, NULL, NULL);
+	assert(!made_has(made_asked_types, made_asked_count, fault_type) && !made_has(made_types, made_count, fault_type));
+	assert(made_name_count("VK_EXT_device_fault") == 0);
+	/* the markers and checkpoints only with the setting, each on its vendor's card */
+	made_run(both, 3, VK_TRUE, 0x1002, NULL, NULL);
+	assert(made_name_count("VK_AMD_buffer_marker") == 0 && made_name_count("VK_NV_device_diagnostic_checkpoints") == 0);
+	made_run(both, 3, VK_TRUE, 0x1002, "1", NULL);
+	assert(made_name_count("VK_AMD_buffer_marker") == 1 && made_name_count("VK_NV_device_diagnostic_checkpoints") == 0);
+	made_run(both, 3, VK_TRUE, 0x10de, "1", NULL);
+	assert(made_name_count("VK_AMD_buffer_marker") == 0 && made_name_count("VK_NV_device_diagnostic_checkpoints") == 1);
+
+	/* HALO_VULKAN_TEST_DEVICE_LOST: the buffer addresses enabled, once */
+	made_run(none, 1, VK_FALSE, 0x1002, NULL, "5");
+	assert(made_addresses_enabled && made_has(made_types, made_count, address_type));
+	/* (and where the device has ray queries, which enable them too: still once, the chain not a loop) */
+	made_run(rays, 3, VK_FALSE, 0x1002, NULL, NULL);
+	chained = made_count;
+	assert(made_addresses_enabled && made_has(made_types, made_count, address_type));
+	assert(made_has(made_types, made_count, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES));
+	made_run(rays, 3, VK_FALSE, 0x1002, NULL, "5");
+	/* (the same structures, none cut off by a second addresses structure: the chain is the one without the switch) */
+	assert(made_addresses_enabled && made_count == chained);
+	assert(made_has(made_types, made_count, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR));
+	assert(made_has(made_types, made_count, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES));
+	made_run(rays, 3, VK_TRUE, 0x1002, "1", NULL);
+	assert(made_addresses_enabled);
+	/* without the setting, a device without ray queries has no addresses */
+	made_run(none, 1, VK_FALSE, 0x1002, NULL, NULL);
+	assert(!made_addresses_enabled && !made_has(made_types, made_count, address_type));
+	reset();
+}
+
 int main(void)
 {
 	static const int32_t full[1][4] = { { 0, 0, 64, 48 } };
@@ -4968,6 +5648,8 @@ int main(void)
 		assert(!xgpu_vulkan_loading_draw(&frame, 0, 0, 0) && !vk.loading_image);
 		vk.queries = NULL;
 	}
+	device_lost_test();
+	device_make_chain_test();
 	reset();
 	puts("Vulkan passes, image views, vertex bindings, synchronization, anti-aliasing, the window and display.hdr passed");
 	return 0;

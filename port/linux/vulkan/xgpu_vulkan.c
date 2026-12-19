@@ -47,6 +47,7 @@ options' gamma) first, where the setting is not 1.
 
 #include "xgpu_vulkan.h"
 #include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_fault.h"
 #include "xgpu_vulkan_fsr4.h"
 #include "xgpu_vulkan_gpu.h"
 #include "xgpu_vulkan_galaxy.h"
@@ -124,7 +125,8 @@ float host_app_render_scale(void);
 	F(vkCreateBuffer) F(vkDestroyBuffer) F(vkGetBufferMemoryRequirements) F(vkBindBufferMemory) \
 	F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkBindImageMemory) \
 	F(vkCreateImageView) F(vkDestroyImageView) F(vkCreateSampler) \
-	F(vkCreateShaderModule) F(vkCreatePipelineCache) F(vkDestroyPipelineCache) F(vkMergePipelineCaches) \
+	F(vkCreateShaderModule) F(vkDestroyShaderModule) F(vkDestroyPipelineLayout) \
+	F(vkCreatePipelineCache) F(vkDestroyPipelineCache) F(vkMergePipelineCaches) \
 	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkCreatePipelineLayout) \
 	F(vkCreateDescriptorSetLayout) \
 	F(vkCreateDescriptorPool) F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) \
@@ -1440,6 +1442,24 @@ static struct
 	uint64_t completed;
 	struct slot slots[SLOTS];
 	struct slot *slot;
+	/* what a lost device logs (device_lost_report): the driver's description
+	of the fault (VK_EXT_device_fault) and, with HALO_VULKAN_DEVICE_FAULT=1,
+	a record of the named work begun and finished, as markers written into a
+	host buffer (VK_AMD_buffer_marker) or as checkpoints the queue keeps
+	(VK_NV_device_diagnostic_checkpoints), each present on the device only */
+	struct
+	{
+		int reporting;
+		PFN_vkGetDeviceFaultInfoEXT fault_info;
+		PFN_vkCmdWriteBufferMarkerAMD write_marker;
+		PFN_vkCmdSetCheckpointNV set_checkpoint;
+		PFN_vkGetQueueCheckpointDataNV checkpoint_data;
+		/* HALO_VULKAN_TEST_DEVICE_LOST: the device has buffer addresses */
+		int test_addresses;
+		VkBuffer markers;
+		struct allocation markers_memory;
+		volatile uint32_t *markers_mapped;
+	} lost;
 	int recording, early_recording;
 	/* the early command buffer holds work of this submission's (not only
 	the frame's GPU time's first timestamp) */
@@ -1953,6 +1973,8 @@ static const char *result_name(VkResult result)
 	}
 }
 
+static void device_lost_report(void);
+
 /* a result checked: 1 if it succeeded, else logged (what failed) */
 static int check(VkResult result, const char *what)
 {
@@ -1960,7 +1982,10 @@ static int check(VkResult result, const char *what)
 		return 1;
 	host_logf(HOST_LOG_ERROR, "vulkan: %s: %s (%d)", what, result_name(result), (int)result);
 	if (result == VK_ERROR_DEVICE_LOST)
+	{
+		device_lost_report();
 		host_fatal("vulkan: the device was lost");
+	}
 	return 0;
 }
 
@@ -2341,40 +2366,14 @@ static void ring_reclaim(void);
 
 static void kt_stalled(uint64_t serial);
 
-/* (serial_wait) the GPU has not passed serial in SERIAL_STALL_NS: what is
-known of it logged, for a GPU that hangs (an endless shader, a dispatch
-beyond the device's limits: the driver may stop the work and never signal
-the timeline, nor say the device is lost) to be found: the timeline's
-value as the driver gives it now, the stuck submission's frame, semaphores
-and named work, and where debug.kernel_times times its frame, the first of
-its timestamps the GPU never wrote */
-static void serial_stalled(uint64_t serial)
+/* (serial_stalled, device_lost_report) the named work recorded into a
+submission, in order, each with how many times in a row */
+static void slot_works_log(const struct slot *slot, uint64_t serial)
 {
-	const struct slot *slot = &vk.slots[serial % SLOTS];
-	uint64_t value = 0;
-	VkResult result = vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value);
 	char line[512];
 	size_t used;
 	uint32_t index;
 
-	host_logf(HOST_LOG_ERROR, "vulkan: the GPU has not passed serial %llu in %llu s: the timeline at %llu (%s), "
-		"%llu passed, %llu taken, frame %llu", (unsigned long long)serial,
-		(unsigned long long)(SERIAL_STALL_NS / 1000000000ull), (unsigned long long)value, result_name(result),
-		(unsigned long long)vk.completed, (unsigned long long)vk.serial, (unsigned long long)vk.frame);
-	if (slot->serial != serial)
-	{
-		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its slot holds %llu now, nothing more known",
-			(unsigned long long)serial, (unsigned long long)slot->serial);
-		return;
-	}
-	/* (submit's: the one queue, a present's acquire semaphore waited for at
-	the transfer stage, its presentable semaphore signalled; none of the
-	frames without a present) */
-	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: frame %llu's, on the one queue, %u command buffers, "
-		"waited for %s semaphore %p, signalled %s semaphore %p besides the timeline", (unsigned long long)serial,
-		(unsigned long long)slot->frame, slot->buffers, slot->waited ? "the acquire" : "no",
-		(void *)(uintptr_t)slot->waited, slot->signalled ? "the presentable" : "no",
-		(void *)(uintptr_t)slot->signalled);
 	used = 0;
 	line[0] = 0;
 	for (index = 0; index < slot->work_count; index++)
@@ -2396,31 +2395,398 @@ static void serial_stalled(uint64_t serial)
 	}
 	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu's work: %s%s (%u more not named)", (unsigned long long)serial,
 		line, slot->work_count ? "" : "none named", slot->works_dropped);
+}
+
+/* (serial_wait) the GPU has not passed serial in SERIAL_STALL_NS: what is
+known of it logged, for a GPU that hangs (an endless shader, a dispatch
+beyond the device's limits: the driver may stop the work and never signal
+the timeline, nor say the device is lost) to be found: the timeline's
+value as the driver gives it now, the stuck submission's frame, semaphores
+and named work, and where debug.kernel_times times its frame, the first of
+its timestamps the GPU never wrote */
+static void serial_stalled(uint64_t serial)
+{
+	const struct slot *slot = &vk.slots[serial % SLOTS];
+	uint64_t value = 0;
+	VkResult result = vkGetSemaphoreCounterValue(vk.device, vk.timeline, &value);
+
+	host_logf(HOST_LOG_ERROR, "vulkan: the GPU has not passed serial %llu in %llu s: the timeline at %llu (%s), "
+		"%llu passed, %llu taken, frame %llu", (unsigned long long)serial,
+		(unsigned long long)(SERIAL_STALL_NS / 1000000000ull), (unsigned long long)value, result_name(result),
+		(unsigned long long)vk.completed, (unsigned long long)vk.serial, (unsigned long long)vk.frame);
+	if (slot->serial != serial)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: its slot holds %llu now, nothing more known",
+			(unsigned long long)serial, (unsigned long long)slot->serial);
+		return;
+	}
+	/* (submit's: the one queue, a present's acquire semaphore waited for at
+	the transfer stage, its presentable semaphore signalled; none of the
+	frames without a present) */
+	host_logf(HOST_LOG_ERROR, "vulkan: serial %llu: frame %llu's, on the one queue, %u command buffers, "
+		"waited for %s semaphore %p, signalled %s semaphore %p besides the timeline", (unsigned long long)serial,
+		(unsigned long long)slot->frame, slot->buffers, slot->waited ? "the acquire" : "no",
+		(void *)(uintptr_t)slot->waited, slot->signalled ? "the presentable" : "no",
+		(void *)(uintptr_t)slot->signalled);
+	slot_works_log(slot, serial);
 	kt_stalled(serial);
 }
 
 /* (xgpu_vulkan_work_timed) named work recorded into the submission being
-recorded, for serial_stalled */
-static void slot_work(const char *name)
+recorded, for serial_stalled and a lost device's report; its number in the
+submission's list, XGPU_FAULT_UNNAMED if it is not listed */
+static uint32_t slot_work(const char *name)
 {
 	struct slot *slot = vk.recording ? vk.slot : NULL;
 	char text[SLOT_WORK_NAME];
 
 	if (!slot || !name)
-		return;
+		return XGPU_FAULT_UNNAMED;
 	if (vk.pass_owner && strcmp(vk.pass_owner, name))
 		snprintf(text, sizeof(text), "%s %s", vk.pass_owner, name);
 	else
 		snprintf(text, sizeof(text), "%s", name);
 	if (slot->work_count && !strcmp(slot->works[slot->work_count - 1], text))
+	{
 		slot->work_times[slot->work_count - 1]++;
-	else if (slot->work_count < SLOT_WORKS)
+		return slot->work_count - 1;
+	}
+	if (slot->work_count < SLOT_WORKS)
 	{
 		memcpy(slot->works[slot->work_count], text, sizeof(text));
-		slot->work_times[slot->work_count++] = 1;
+		slot->work_times[slot->work_count] = 1;
+		return slot->work_count++;
 	}
-	else
-		slot->works_dropped++;
+	slot->works_dropped++;
+	return XGPU_FAULT_UNNAMED;
+}
+
+/* ---------- a lost device's report
+
+A lost device (VK_ERROR_DEVICE_LOST: the driver's timeout, a page fault)
+ended the game with "the device was lost" and nothing more. Now halo.log
+also gets the fault's description (VK_EXT_device_fault, where the device
+has it: nothing is recorded for it, it is asked for when a device is lost) and the
+named work of the submissions the GPU had not passed, as many as the slots hold
+(the names serial_stalled lists). With
+HALO_VULKAN_DEVICE_FAULT=1 it also gets the named work the device last
+began and finished: xgpu_vulkan_work_timed writes a VK_AMD_buffer_marker
+marker or a VK_NV_device_diagnostic_checkpoints checkpoint at each, which
+costs a little each submission, so it is asked for. A device without an
+extension lacks what it gives. */
+
+/* (xgpu_fault_format) the work a marker names, from the slots as they stand */
+static void lost_work_name(void *context, uint32_t serial, uint32_t work, char *text, size_t size)
+{
+	uint32_t index;
+
+	(void)context;
+	for (index = 0; index < SLOTS; index++)
+	{
+		const struct slot *slot = &vk.slots[index];
+
+		if ((uint32_t)(slot->serial & 0xffffffu) == serial && slot->serial && work < slot->work_count)
+		{
+			snprintf(text, size, "%s (submission %llu)", slot->works[work], (unsigned long long)slot->serial);
+			return;
+		}
+	}
+}
+
+/* the markers' buffer, made when the first is written: the host's, cached,
+which is read once the device is lost. (Host coherent memory says nothing of
+the GPU's own caches: after a hang a marker may not have reached it, so a
+step read back can be older than the one the GPU reached; the device's
+checkpoints, which the driver keeps, have no such limit.) */
+static int lost_markers_make(void)
+{
+	void *mapped = NULL;
+
+	if (vk.lost.markers_mapped)
+		return 1;
+	if (!buffer_make(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, BUFFER_READBACK, &vk.lost.markers, &vk.lost.markers_memory,
+		&mapped, NULL) || !mapped)
+	{
+		vk.lost.write_marker = NULL;
+		return 0;
+	}
+	memset(mapped, 0, 16);
+	vk.lost.markers_mapped = (volatile uint32_t *)mapped;
+	return 1;
+}
+
+/* (xgpu_vulkan_work_timed) the named work begun: its marker written at the
+top of the pipe (begun) and at the bottom (every command before it done) */
+static void lost_work_marker(VkCommandBuffer commands, uint32_t work)
+{
+	uint32_t marker;
+
+	if (!commands || (!vk.lost.write_marker && !vk.lost.set_checkpoint))
+		return;
+	marker = xgpu_fault_marker(vk.serial, work);
+	if (vk.lost.write_marker && lost_markers_make())
+	{
+		vk.lost.write_marker(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.lost.markers, 0, marker);
+		vk.lost.write_marker(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.lost.markers, 4, marker);
+	}
+	if (vk.lost.set_checkpoint)
+		vk.lost.set_checkpoint(commands, (const void *)(uintptr_t)marker);
+}
+
+/* what the device says: its markers, its checkpoints, its fault */
+static void lost_device_says(struct xgpu_fault_report *report, char *description, VkDeviceFaultVendorInfoEXT *vendors)
+{
+	if (vk.lost.markers_mapped)
+	{
+		report->have_markers = 1;
+		report->begun = vk.lost.markers_mapped[0];
+		report->done = vk.lost.markers_mapped[1];
+	}
+	if (vk.lost.checkpoint_data)
+	{
+		VkCheckpointDataNV points[16];
+		uint32_t count = 0, index;
+
+		vk.lost.checkpoint_data(vk.queue, &count, NULL);
+		if (count > 16)
+			count = 16;
+		for (index = 0; index < count; index++)
+		{
+			memset(&points[index], 0, sizeof(points[index]));
+			points[index].sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
+		}
+		if (count)
+			vk.lost.checkpoint_data(vk.queue, &count, points);
+		report->have_checkpoints = 1;
+		for (index = 0; index < count; index++)
+		{
+			report->checkpoints[index].marker = (uint32_t)(uintptr_t)points[index].pCheckpointMarker;
+			report->checkpoints[index].stage = (uint32_t)points[index].stage;
+		}
+		report->checkpoint_count = count;
+	}
+	if (vk.lost.fault_info)
+	{
+		VkDeviceFaultCountsEXT counts;
+		VkDeviceFaultInfoEXT info;
+		VkDeviceFaultAddressInfoEXT addresses[XGPU_FAULT_ADDRESSES];
+		uint32_t index;
+
+		memset(&counts, 0, sizeof(counts));
+		counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+		if (vk.lost.fault_info(vk.device, &counts, NULL) < 0)
+			return;
+		if (counts.addressInfoCount > XGPU_FAULT_ADDRESSES)
+			counts.addressInfoCount = XGPU_FAULT_ADDRESSES;
+		if (counts.vendorInfoCount > XGPU_FAULT_VENDORS)
+			counts.vendorInfoCount = XGPU_FAULT_VENDORS;
+		counts.vendorBinarySize = 0;
+		memset(addresses, 0, sizeof(addresses));
+		memset(vendors, 0, XGPU_FAULT_VENDORS * sizeof(*vendors));
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+		info.pAddressInfos = addresses;
+		info.pVendorInfos = vendors;
+		if (vk.lost.fault_info(vk.device, &counts, &info) < 0)
+			return;
+		memcpy(description, info.description, sizeof(info.description));
+		description[sizeof(info.description) - 1] = 0;
+		report->description = description;
+		for (index = 0; index < counts.addressInfoCount; index++)
+		{
+			report->addresses[index].address = addresses[index].reportedAddress;
+			report->addresses[index].precision = addresses[index].addressPrecision;
+			report->addresses[index].type = (int)addresses[index].addressType;
+		}
+		report->address_count = counts.addressInfoCount;
+		for (index = 0; index < counts.vendorInfoCount; index++)
+		{
+			vendors[index].description[sizeof(vendors[index].description) - 1] = 0;
+			report->vendors[index].description = vendors[index].description;
+			report->vendors[index].code = vendors[index].vendorFaultCode;
+			report->vendors[index].data = vendors[index].vendorFaultData;
+		}
+		report->vendor_count = counts.vendorInfoCount;
+	}
+}
+
+/* HALO_VULKAN_TEST_DEVICE_LOST=<n>: from the n-th submission on, once, a compute shader that
+writes to an address no buffer has (a page fault the driver ends as a lost device), for
+testing the report on a card. Needs bufferDeviceAddress, which the device is then made with;
+without it nothing is recorded. For testing only. */
+static const uint32_t lost_test_words[] =
+{
+	0x07230203, 0x00010500, 0x0008000b, 0x00000018, 0x00000000, 0x00020011,
+	0x00000001, 0x00020011, 0x000014e3, 0x0006000b, 0x00000001, 0x4c534c47,
+	0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x000014e4, 0x00000001,
+	0x0005000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, 0x00060010,
+	0x00000004, 0x00000011, 0x00000001, 0x00000001, 0x00000001, 0x00030003,
+	0x00000002, 0x000001c2, 0x00070004, 0x455f4c47, 0x625f5458, 0x65666675,
+	0x65725f72, 0x65726566, 0x0065636e, 0x00090004, 0x455f4c47, 0x625f5458,
+	0x65666675, 0x65725f72, 0x65726566, 0x5f65636e, 0x63657675, 0x00000032,
+	0x00040005, 0x00000004, 0x6e69616d, 0x00000000, 0x00040005, 0x00000008,
+	0x68776f4e, 0x00657265, 0x00050006, 0x00000008, 0x00000000, 0x756c6176,
+	0x00000065, 0x00030005, 0x0000000a, 0x00646162, 0x00030047, 0x00000008,
+	0x00000002, 0x00050048, 0x00000008, 0x00000000, 0x00000023, 0x00000000,
+	0x00030047, 0x0000000a, 0x000014ec, 0x00040047, 0x00000017, 0x0000000b,
+	0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+	0x00030027, 0x00000006, 0x000014e5, 0x00040015, 0x00000007, 0x00000020,
+	0x00000000, 0x0003001e, 0x00000008, 0x00000007, 0x00040020, 0x00000006,
+	0x000014e5, 0x00000008, 0x00040020, 0x00000009, 0x00000007, 0x00000006,
+	0x00040017, 0x0000000b, 0x00000007, 0x00000002, 0x0004002b, 0x00000007,
+	0x0000000c, 0xdead0000, 0x0004002b, 0x00000007, 0x0000000d, 0x00007fff,
+	0x0005002c, 0x0000000b, 0x0000000e, 0x0000000c, 0x0000000d, 0x00040015,
+	0x00000011, 0x00000020, 0x00000001, 0x0004002b, 0x00000011, 0x00000012,
+	0x00000000, 0x0004002b, 0x00000007, 0x00000013, 0x00000001, 0x00040020,
+	0x00000014, 0x000014e5, 0x00000007, 0x00040017, 0x00000016, 0x00000007,
+	0x00000003, 0x0006002c, 0x00000016, 0x00000017, 0x00000013, 0x00000013,
+	0x00000013, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+	0x000200f8, 0x00000005, 0x0004003b, 0x00000009, 0x0000000a, 0x00000007,
+	0x0004007c, 0x00000006, 0x0000000f, 0x0000000e, 0x0003003e, 0x0000000a,
+	0x0000000f, 0x0004003d, 0x00000006, 0x00000010, 0x0000000a, 0x00050041,
+	0x00000014, 0x00000015, 0x00000010, 0x00000012, 0x0005003e, 0x00000015,
+	0x00000013, 0x00000002, 0x00000010, 0x000100fd, 0x00010038
+};
+
+static struct
+{
+	uint64_t from;
+	int done;
+	VkPipeline pipeline;
+} lost_test;
+
+static int lost_test_pipeline(void)
+{
+	VkShaderModuleCreateInfo module_info;
+	VkPipelineLayoutCreateInfo layout_info;
+	VkComputePipelineCreateInfo info;
+	VkShaderModule module;
+	VkPipelineLayout layout;
+	int result;
+
+	if (lost_test.pipeline)
+		return 1;
+	memset(&module_info, 0, sizeof(module_info));
+	module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	module_info.codeSize = sizeof(lost_test_words);
+	module_info.pCode = lost_test_words;
+	memset(&layout_info, 0, sizeof(layout_info));
+	layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	if (!check(vkCreateShaderModule(vk.device, &module_info, NULL, &module), "vkCreateShaderModule") ||
+		!check(vkCreatePipelineLayout(vk.device, &layout_info, NULL, &layout), "vkCreatePipelineLayout"))
+		return 0;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	info.stage.module = module;
+	info.stage.pName = "main";
+	info.layout = layout;
+	result = check(vkCreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &info, NULL, &lost_test.pipeline),
+		"vkCreateComputePipelines");
+	/* (the pipeline keeps what it needs of them) */
+	vkDestroyPipelineLayout(vk.device, layout, NULL);
+	vkDestroyShaderModule(vk.device, module, NULL);
+	return result;
+}
+
+/* (device_make) the submission HALO_VULKAN_TEST_DEVICE_LOST's dispatch is first recorded into, setting being its
+value: 0 (none) where it is unset, not above 0, or the device has no buffer addresses (addresses: its
+bufferDeviceAddress feature), which its shader's address needs and which the device is then made with */
+static uint64_t lost_test_from(const char *setting, VkBool32 addresses)
+{
+	long long from = setting ? atoll(setting) : 0;
+
+	return from > 0 && addresses ? (uint64_t)from : 0;
+}
+
+/* (device_make) the functions of the extensions enabled for the report: a device's checkpoints need
+both of theirs, or neither is kept */
+static void lost_functions_load(int fault, int markers, int checkpoints)
+{
+	if (fault)
+		vk.lost.fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(vk.device, "vkGetDeviceFaultInfoEXT");
+	if (markers)
+		vk.lost.write_marker = (PFN_vkCmdWriteBufferMarkerAMD)vkGetDeviceProcAddr(vk.device,
+			"vkCmdWriteBufferMarkerAMD");
+	if (checkpoints)
+	{
+		vk.lost.set_checkpoint = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(vk.device, "vkCmdSetCheckpointNV");
+		vk.lost.checkpoint_data = (PFN_vkGetQueueCheckpointDataNV)vkGetDeviceProcAddr(vk.device,
+			"vkGetQueueCheckpointDataNV");
+		if (!vk.lost.set_checkpoint || !vk.lost.checkpoint_data)
+		{
+			vk.lost.set_checkpoint = NULL;
+			vk.lost.checkpoint_data = NULL;
+		}
+	}
+}
+
+/* (submit) the loss's dispatch recorded into the main commands, named as work */
+static void lost_test_record(VkCommandBuffer commands)
+{
+	if (!lost_test.from || lost_test.done || vk.serial < lost_test.from || !vk.lost.test_addresses)
+		return;
+	lost_test.done = 1;
+	if (!lost_test_pipeline())
+		return;
+	xgpu_vulkan_work_timed(commands, "the test device loss's dispatch (HALO_VULKAN_TEST_DEVICE_LOST)", 0);
+	vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, lost_test.pipeline);
+	vkCmdDispatch(commands, 1, 1, 1);
+	host_logf(HOST_LOG_WARN, "vulkan: HALO_VULKAN_TEST_DEVICE_LOST: submission %llu writes to an address no buffer has",
+		(unsigned long long)vk.serial);
+}
+
+/* (check) the device lost: what is known logged, once */
+static void device_lost_report(void)
+{
+	/* (static: the report is large, and a lost device's thread may be a small one's) */
+	static struct xgpu_fault_report report;
+	static char description[VK_MAX_DESCRIPTION_SIZE], text[4096];
+	static VkDeviceFaultVendorInfoEXT vendors[XGPU_FAULT_VENDORS];
+	uint64_t serial, first, passed;
+	unsigned dropped;
+	const char *line, *end;
+
+	/* (the render thread's, which records and waits, so that vk.serial and the slots do not
+	move under it; a loss another thread meets while this one reports is not reported again) */
+	if (vk.lost.reporting)
+		return;
+	vk.lost.reporting = 1;
+	/* (a device lost as it is made, before its timeline and functions are there: nothing to ask) */
+	if (!vk.device || !vk.timeline || !vkGetSemaphoreCounterValue)
+	{
+		host_logf(HOST_LOG_ERROR, "vulkan: the device was lost before it was made: nothing more is known");
+		return;
+	}
+	/* (what the driver says the timeline has reached, if it still says: else what was last known) */
+	passed = completed_serial();
+	host_logf(HOST_LOG_ERROR, "vulkan: the device was lost: submission %llu recorded or being recorded, %llu passed",
+		(unsigned long long)vk.serial, (unsigned long long)passed);
+	memset(&report, 0, sizeof(report));
+	lost_device_says(&report, description, vendors);
+	xgpu_fault_format(&report, lost_work_name, NULL, text, sizeof(text), &dropped);
+	for (line = text; *line; line = end + 1)
+	{
+		end = strchr(line, '\n');
+		if (!end)
+			break;
+		host_logf(HOST_LOG_ERROR, "vulkan: %.*s", (int)(end - line), line);
+	}
+	if (dropped)
+		host_logf(HOST_LOG_ERROR, "vulkan: %u more lines of the report did not fit", dropped);
+	/* (the named work of the submissions the GPU had not passed, up to the one being recorded,
+	which may be the one that faulted: at most as many as the slots hold) */
+	first = passed + 1;
+	if (vk.serial >= SLOTS && first + SLOTS <= vk.serial)
+		first = vk.serial - SLOTS + 1;
+	for (serial = first; serial <= vk.serial; serial++)
+	{
+		const struct slot *slot = &vk.slots[serial % SLOTS];
+
+		if (slot->serial == serial)
+			slot_works_log(slot, serial);
+	}
 }
 
 /* waits until the GPU has passed serial */
@@ -4903,7 +5269,12 @@ static void timing_draw_mark(VkCommandBuffer commands, int after)
 void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int after)
 {
 	if (!after)
-		slot_work(name);
+	{
+		uint32_t work = slot_work(name);
+
+		if (name)
+			lost_work_marker(commands, work);
+	}
 	kt_named(commands, name, after);
 	if (!timing.active)
 		return;
@@ -11525,6 +11896,7 @@ static uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_semaphore)
 		check(vkEndCommandBuffer(vk.slot->early), "vkEndCommandBuffer");
 		buffers[count++] = vk.slot->early;
 	}
+	lost_test_record(vk.slot->main);
 	check(vkEndCommandBuffer(vk.slot->main), "vkEndCommandBuffer");
 	buffers[count++] = vk.slot->main;
 	/* (a barrier no pass came after, a transfer with no number: the next
@@ -15752,6 +16124,16 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT available_interlock, interlock;
 	VkPhysicalDeviceImageCompressionControlFeaturesEXT available_compression, compression;
 	VkDriverId driver = driver_id();
+	/* (device_lost_report: the fault's description where the device has
+	VK_EXT_device_fault; with HALO_VULKAN_DEVICE_FAULT=1 also one vendor's
+	record of the named work begun and finished: NVIDIA's checkpoints on
+	NVIDIA's cards, AMD's buffer markers on the others'; each only where the
+	device has it. HALO_VULKAN_TEST_DEVICE_LOST=<n>: lost_test_record) */
+	struct xgpu_fault_plan fault_plan;
+	int fault, checkpoints, markers;
+	VkPhysicalDeviceFaultFeaturesEXT available_fault, fault_features;
+	uint64_t test_from;
+	int test_addresses;
 	VkDeviceQueueCreateInfo queues[2];
 	uint32_t queue_count = 1;
 	VkDeviceCreateInfo info;
@@ -15977,6 +16359,20 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		*chain = &available_maintenance;
 		chain = &available_maintenance.pNext;
+	}
+	xgpu_fault_plan(&fault_plan, getenv("HALO_VULKAN_DEVICE_FAULT"), vk.properties.vendorID,
+		device_has_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME),
+		device_has_extension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME),
+		device_has_extension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME));
+	fault = fault_plan.fault;
+	checkpoints = fault_plan.checkpoints;
+	markers = fault_plan.markers;
+	memset(&available_fault, 0, sizeof(available_fault));
+	available_fault.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+	if (fault)
+	{
+		*chain = &available_fault;
+		chain = &available_fault.pNext;
 	}
 	vkGetPhysicalDeviceFeatures2(vk.physical, &available);
 	if (!required_features(&available, &available12, &available13) || !depth_format_choose())
@@ -16381,6 +16777,39 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		}
 	}
 
+	if (fault && available_fault.deviceFault && extension_count < 48)
+	{
+		memset(&fault_features, 0, sizeof(fault_features));
+		fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+		fault_features.deviceFault = VK_TRUE;
+		*chain = &fault_features;
+		chain = &fault_features.pNext;
+		extensions[extension_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
+	}
+	else
+		fault = 0;
+	if (markers && extension_count < 48)
+		extensions[extension_count++] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME;
+	else
+		markers = 0;
+	if (checkpoints && extension_count < 48)
+		extensions[extension_count++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
+	else
+		checkpoints = 0;
+
+	/* (HALO_VULKAN_TEST_DEVICE_LOST: buffer addresses, which its shader's address needs, where the
+	device is not made with them already) */
+	test_from = lost_test_from(getenv("HALO_VULKAN_TEST_DEVICE_LOST"), available12.bufferDeviceAddress);
+	test_addresses = test_from != 0;
+	if (test_addresses && !vk.capabilities.ray_queries && !dlss)
+	{
+		memset(&addresses, 0, sizeof(addresses));
+		addresses.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+		addresses.bufferDeviceAddress = VK_TRUE;
+		*chain = &addresses;
+		chain = &addresses.pNext;
+	}
+
 	memset(queues, 0, sizeof(queues));
 	queues[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
 	queues[0].queueFamilyIndex = vk.queue_family;
@@ -16459,6 +16888,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	}
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
+	memset(&vk.lost, 0, sizeof(vk.lost));
+	memset(&lost_test, 0, sizeof(lost_test));
+	vk.lost.test_addresses = test_addresses;
+	lost_test.from = test_from;
+	lost_functions_load(fault, markers, checkpoints);
+	host_logf(HOST_LOG_INFO, "vulkan: should the device be lost, halo.log gets the "
+		"named work of the submissions the GPU has not passed%s%s%s", vk.lost.set_checkpoint ? ", the device's checkpoints "
+		"(VK_NV_device_diagnostic_checkpoints)" : "", vk.lost.write_marker ? ", the device's markers "
+		"(VK_AMD_buffer_marker)" : "", vk.lost.fault_info ? " and its fault (VK_EXT_device_fault)" : "");
 	vk.async_queue = VK_NULL_HANDLE;
 	if (queue_count == 2)
 	{

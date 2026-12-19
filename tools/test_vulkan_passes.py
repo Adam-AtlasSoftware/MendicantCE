@@ -559,3 +559,63 @@ def test_gpu_choice(tmp_path):
                     str(ROOT / "port/linux/vulkan/tests/gpu_choose_test.c"), "-o", str(binary)], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_device_fault_report(tmp_path):
+    """A lost device's report: the markers' numbering, the work a marker
+    names, VK_EXT_device_fault's description, and no lines at all for a
+    device without the extensions (port/linux/vulkan/tests/fault_test.c, the
+    real xgpu_vulkan_fault.c; no Vulkan headers needed)."""
+    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
+    if not cc:
+        pytest.skip("needs a C compiler")
+    binary = tmp_path / "fault"
+    subprocess.run([cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                    str(ROOT / "port/linux/vulkan/tests/fault_test.c"), "-o", str(binary)], check=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "fault_test: ok" in run.stdout
+
+
+def test_device_fault_device_make():
+    """What device_make enables for the lost device's report (xgpu_vulkan.c): only what
+    xgpu_fault_plan says, each extension added only where its flag is set, its functions
+    taken and its markers written only then; without them the extension list and the pNext
+    chain are as before. The plan itself is tested in fault_test.c, and the chains device_make makes (no structure twice, the
+    features enabled as expected) in passes_test.c's device_make_chain_test, over a fake device."""
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+    body = text[text.index("static int device_make("):]
+    body = body[:body.index("\nstatic ", 100)]
+    assert 'xgpu_fault_plan(&fault_plan, getenv("HALO_VULKAN_DEVICE_FAULT"), vk.properties.vendorID,' in body
+    assert "fault = fault_plan.fault;\n\tcheckpoints = fault_plan.checkpoints;\n\tmarkers = fault_plan.markers;" in body
+    # the feature query and the enabled feature chained only with the extension
+    assert "\tif (fault)\n\t{\n\t\t*chain = &available_fault;" in body
+    assert "if (fault && available_fault.deviceFault && extension_count < 48)" in body
+    assert "\tif (markers && extension_count < 48)\n\t\textensions[extension_count++] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME;" in body
+    assert ("\tif (checkpoints && extension_count < 48)\n\t\textensions[extension_count++] = "
+            "VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;") in body
+    # the functions loaded (lost_functions_load, tested in passes_test.c) for what was enabled, and the test switch's
+    # dispatch only where the device has buffer addresses (lost_test_from, tested there too)
+    assert "lost_functions_load(fault, markers, checkpoints);" in body
+    assert 'lost_test_from(getenv("HALO_VULKAN_TEST_DEVICE_LOST"), available12.bufferDeviceAddress);' in body
+    assert "lost_test.from = test_from;" in body
+    # nothing is written without a function
+    marker = text[text.index("static void lost_work_marker("):]
+    marker = marker[:marker.index("\n}\n")]
+    assert "if (!commands || (!vk.lost.write_marker && !vk.lost.set_checkpoint))\n\t\treturn;" in marker
+    assert "if (vk.lost.write_marker && lost_markers_make())" in marker
+    assert "if (vk.lost.set_checkpoint)" in marker
+
+
+def test_device_fault_extensions_are_each_added_once_and_guarded():
+    """Each extension the lost device's report asks for is added to the device once, under its own flag (a device
+    that has none of them, or without the setting, is made with the extensions it had)."""
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+    body = text[text.index("static int device_make("):]
+    body = body[:body.index("\nstatic ", 100)]
+    for name, flag in (("VK_AMD_BUFFER_MARKER_EXTENSION_NAME", "markers"),
+                       ("VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME", "checkpoints"),
+                       ("VK_EXT_DEVICE_FAULT_EXTENSION_NAME", "fault")):
+        assert body.count(f"extensions[extension_count++] = {name};") == 1, name
+        add = body[:body.index(f"extensions[extension_count++] = {name};")]
+        assert f"if ({flag} " in add[add.rindex("\n\tif ("):] or f"if (fault && available_fault" in add[-200:], name
