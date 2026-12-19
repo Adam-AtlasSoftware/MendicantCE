@@ -82,7 +82,7 @@ concurrency:
 
 permissions:
   contents: read
-  # (the Linux jobs' container image, ghcr.io/openh1/ci-linux)
+  # (the Linux jobs' container image, ghcr.io/adam-atlassoftware/ci-linux)
   packages: read
 
 env:
@@ -295,7 +295,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # (.github/ci-image/Dockerfile: Ubuntu 22.04 with the packages)
     container:
-      image: ghcr.io/openh1/ci-linux:ubuntu-22.04-arm64
+      image: ghcr.io/adam-atlassoftware/ci-linux:ubuntu-22.04-arm64
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
@@ -460,7 +460,7 @@ jobs:
     # (.github/ci-image/Dockerfile, as the 64-bit ARM job's)
     # (none on our machines: their runners run in this image's files)
     container:
-      image: ${{ needs.changes.outputs.self_hosted != 'true' && 'ghcr.io/openh1/ci-linux:ubuntu-22.04-x86_64' || '' }}
+      image: ${{ needs.changes.outputs.self_hosted != 'true' && 'ghcr.io/adam-atlassoftware/ci-linux:ubuntu-22.04-x86_64' || '' }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
@@ -689,7 +689,7 @@ jobs:
     # (.github/ci-image/Dockerfile: linux-x86_64's packages and system clang)
     # (none on our machines: their runners run in this image's files)
     container:
-      image: ${{ needs.changes.outputs.self_hosted != 'true' && 'ghcr.io/openh1/ci-linux:ubuntu-22.04-x86_64' || '' }}
+      image: ${{ needs.changes.outputs.self_hosted != 'true' && 'ghcr.io/adam-atlassoftware/ci-linux:ubuntu-22.04-x86_64' || '' }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}

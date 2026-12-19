@@ -2,7 +2,7 @@ name: CI image
 
 # The Linux jobs' container (.github/ci-image/Dockerfile), for each
 # processor on its own runner: built when its folder changes, to check it,
-# and published from master to ghcr.io/openh1/ci-linux, which
+# and published from master to ghcr.io/adam-atlassoftware/ci-linux, which
 # .github/workflows/build.yml's Linux jobs run in. Publishing takes the
 # run's GITHUB_TOKEN alone, with packages: write in master's job only.
 on:
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/openh1/ci-linux
+  IMAGE: ghcr.io/adam-atlassoftware/ci-linux
 
 jobs:
   # (a branch's: built, not published)
@@ -41,7 +41,7 @@ jobs:
         run: docker build --pull --build-arg ARCH=${{ matrix.arch }} -t ci-linux .github/ci-image
 
   publish:
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/v5ci/image'
     strategy:
       matrix:
         include:
