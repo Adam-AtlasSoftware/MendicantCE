@@ -559,3 +559,159 @@ def test_gpu_choice(tmp_path):
                     str(ROOT / "port/linux/vulkan/tests/gpu_choose_test.c"), "-o", str(binary)], check=True)
     run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_device_memory_line(tmp_path):
+    """The device memory line: each use's bytes counted and given back, the
+    uses under a megabyte left out, the budget where the device tells it, and
+    a line that does not fit (port/linux/vulkan/tests/memory_test.c, the real
+    xgpu_vulkan_memory.c; no Vulkan headers needed)."""
+    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
+    if not cc:
+        pytest.skip("needs a C compiler")
+    binary = tmp_path / "memory"
+    subprocess.run([cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+                    str(ROOT / "port/linux/vulkan/tests/memory_test.c"), "-o", str(binary)], check=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "memory_test: ok" in run.stdout
+
+
+def test_device_memory_lt2_counted():
+    """Every image or buffer lt2's files make through the core is counted as lt2's, and no file
+    of another use takes the names that do it (xgpu_vulkan_lt2_counted.h); the map's lines are the
+    stream's (passes_test.c tests what they say and when)."""
+    folder = ROOT / "port/linux/vulkan"
+    header = (folder / "xgpu_vulkan_lt2_counted.h").read_text()
+    for name in ("image_create", "buffer_create", "buffer_create_device", "buffer_create_mirror",
+                 "buffer_create_bar_dynamic"):
+        assert f"#define xgpu_vulkan_{name}(" in header
+        assert f"xgpu_vulkan_{name}_for(XGPU_MEMORY_LT2, " in header
+    calls = re.compile(r"\bxgpu_vulkan_(image_create|buffer_create(_device|_mirror|_bar_dynamic)?)\(")
+    for source in sorted(folder.glob("xgpu_vulkan_*.c")):
+        text = source.read_text()
+        counted = '#include "xgpu_vulkan_lt2_counted.h"' in text
+        lt2 = source.name.startswith("xgpu_vulkan_lt2")
+        if lt2 and calls.search(text):
+            assert counted, f"{source.name} makes the core's images or buffers and does not count them as lt2's"
+        if counted:
+            assert lt2, f"{source.name} is not lt2's: its memory would be counted as lt2's"
+            # after every other include, so that no declaration is renamed
+            assert text.rindex('#include "xgpu_vulkan_lt2_counted.h"') > text.rindex("\n#include ")
+    core = (folder / "xgpu_vulkan.c").read_text()
+    # a buffer's bar memory refused is a fallback to the host's memory, not a failure said in the log
+    bar = core[core.index("static int buffer_make("):]
+    bar = bar[:bar.index("\nstatic ", 100)]
+    assert "xgpu_vulkan_memory_log" not in bar
+    # the texture store's images are the store's, and only through its own call
+    store = (folder / "xgpu_vulkan_textures.c").read_text()
+    made = store[store.index("static struct xgpu_vulkan_image *store_image_create("):]
+    made = made[:made.index("\n}\n")]
+    assert "xgpu_vulkan_memory_use(XGPU_MEMORY_TEXTURES)" in made
+    assert store.replace(made, "").count("xgpu_vulkan_image_create(") == 0
+    # the map's memory said at the end of its preparation, and again 300 frames later
+    stream = (folder / "xgpu_vulkan_stream.c").read_text()
+    prepared = stream[stream.index("static uint32_t stream_prepared("):]
+    assert "xgpu_vulkan_memory_map_prepared();" in prepared[:prepared.index("\n}\n")]
+    frame = stream[stream.index("static void stream_frame_end("):]
+    assert "xgpu_vulkan_memory_frame_end();" in frame[:frame.index("\n}\n")]
+
+
+EFFECTS_BUFFERS_TEST = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+#include "xgpu_vulkan_memory.h"
+static int64_t counted[XGPU_MEMORY_USES];
+static char said[256];
+static int bind_result, allocate_result;
+static void xgpu_vulkan_memory_counted(int use, uint32_t type, int64_t bytes) { (void)type; counted[use] += bytes; }
+static void xgpu_vulkan_memory_log(const char *why) { snprintf(said, sizeof(said), "%s", why); }
+static int xgpu_vulkan_bar_type(VkDeviceSize bytes) { (void)bytes; return -1; }
+static VkResult VKAPI_CALL create_buffer(VkDevice d, const VkBufferCreateInfo *i, const VkAllocationCallbacks *a, VkBuffer *b)
+{ (void)d; (void)i; (void)a; *b = (VkBuffer)(uintptr_t)7; return VK_SUCCESS; }
+static void VKAPI_CALL destroy_buffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
+static void VKAPI_CALL requirements(VkDevice d, VkBuffer b, VkMemoryRequirements *r)
+{ (void)d; (void)b; r->size = 3u << 20; r->alignment = 256; r->memoryTypeBits = 1; }
+static VkResult VKAPI_CALL allocate_memory(VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *m)
+{ (void)d; (void)i; (void)a; *m = allocate_result == VK_SUCCESS ? (VkDeviceMemory)(uintptr_t)9 : VK_NULL_HANDLE; return allocate_result; }
+static void VKAPI_CALL free_memory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VkResult VKAPI_CALL bind_buffer(VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o)
+{ (void)d; (void)b; (void)m; (void)o; return bind_result; }
+static VkResult VKAPI_CALL map_memory(VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p)
+{ static char bytes[16]; (void)d; (void)m; (void)o; (void)s; (void)f; *p = bytes; return VK_SUCCESS; }
+static VkDeviceAddress VKAPI_CALL buffer_address(VkDevice d, const VkBufferDeviceAddressInfo *i) { (void)d; (void)i; return 64; }
+static struct
+{
+    VkDevice device;
+    VkPhysicalDeviceMemoryProperties memory;
+    PFN_vkCreateBuffer create_buffer;
+    PFN_vkDestroyBuffer destroy_buffer;
+    PFN_vkGetBufferMemoryRequirements requirements;
+    PFN_vkAllocateMemory allocate_memory;
+    PFN_vkFreeMemory free_memory;
+    PFN_vkBindBufferMemory bind_buffer;
+    PFN_vkMapMemory map_memory;
+    PFN_vkGetBufferDeviceAddress buffer_address;
+} effects;
+/* (the file's) */
+int main(void)
+{
+    struct effects_buffer buffer;
+
+    effects.memory.memoryTypeCount = 1;
+    effects.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    effects.create_buffer = create_buffer;
+    effects.destroy_buffer = destroy_buffer;
+    effects.requirements = requirements;
+    effects.allocate_memory = allocate_memory;
+    effects.free_memory = free_memory;
+    effects.bind_buffer = bind_buffer;
+    effects.map_memory = map_memory;
+    effects.buffer_address = buffer_address;
+    /* made: its allocation counted as lt2's; freed: given back */
+    assert(effects_buffer_make(1000, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer));
+    assert(counted[XGPU_MEMORY_LT2] == 3 << 20 && !said[0]);
+    effects_buffer_free(&buffer);
+    assert(counted[XGPU_MEMORY_LT2] == 0);
+    /* allocated and then not bound: given back as it is freed */
+    bind_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    assert(!effects_buffer_make(1000, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer));
+    assert(counted[XGPU_MEMORY_LT2] == 0 && !said[0]);
+    /* refused: said, nothing counted */
+    bind_result = VK_SUCCESS;
+    allocate_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    assert(!effects_buffer_make(1000, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, &buffer));
+    assert(counted[XGPU_MEMORY_LT2] == 0 && strstr(said, "an allocation of 3 MB for the effects' structures failed"));
+    puts("effects buffers: ok");
+    return 0;
+}
+"""
+
+
+def test_effects_buffers_counted(tmp_path):
+    """The lighting effects' own buffers (xgpu_vulkan_lt2_effects.c, which allocates them itself): each
+    allocation counted as lt2's as it is made and given back as it is freed, or as a buffer made only in
+    part is let go of, and a refusal said. The file's own functions are compiled over a fake device."""
+    cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc")
+    candidates = [ROOT / f"build/{name}/third_party/vulkan-headers" for name in ("linux_x86_64", "linux_arm64")]
+    headers = next((path for path in candidates + [Path("/usr/include")]
+                    if (path / "vulkan/vulkan_core.h").exists()), None)
+    if not cc or headers is None:
+        pytest.skip("needs a C compiler and Vulkan headers")
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan_lt2_effects.c").read_text()
+    kind = text[text.index("struct effects_buffer\n{"):]
+    kind = kind[:kind.index("};\n") + 3]
+    functions = text[text.index("static int effects_memory_type("):
+                     text.index("static VkAccelerationStructureKHR effects_structure_make(")]
+    source = tmp_path / "effects_buffers.c"
+    source.write_text(EFFECTS_BUFFERS_TEST.replace("/* (the file's) */", kind + functions))
+    binary = tmp_path / "effects_buffers"
+    subprocess.run([cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", f"-I{headers}",
+                    f"-I{ROOT / 'port/linux/vulkan'}", str(source), "-o", str(binary)], check=True)
+    run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "effects buffers: ok" in run.stdout

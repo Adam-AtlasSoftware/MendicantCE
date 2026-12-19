@@ -25,6 +25,7 @@ the counts of a sparse pass's launch the GPU's own (an indirect dispatch).
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 /* Lane D helpers in xgpu_vulkan_lt2_lights.c for overlapping air-grid compute on async queue. */
 extern void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame);

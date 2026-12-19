@@ -46,8 +46,10 @@ The lane's row: x the quads (0 none), yzw the eye they were drawn for.
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 /* the quads a frame holds (each set's most), the groups, the windows */
 #define EFFECTS_MOST 16384u
@@ -99,6 +101,9 @@ struct effects_buffer
 	VkDeviceAddress address;
 	VkDeviceSize size;
 	void *mapped;
+	/* its memory's type and bytes, counted as lt2's (xgpu_vulkan_memory_counted) */
+	uint32_t type;
+	VkDeviceSize bytes;
 };
 
 struct effects_slot
@@ -379,14 +384,32 @@ static int effects_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int 
 	allocate.pNext = &flags;
 	allocate.allocationSize = requirements.size;
 	allocate.memoryTypeIndex = (uint32_t)type;
-	if (type < 0 || effects.allocate_memory(effects.device, &allocate, NULL, &buffer->memory) != VK_SUCCESS ||
+	if (type >= 0 && effects.allocate_memory(effects.device, &allocate, NULL, &buffer->memory) == VK_SUCCESS)
+	{
+		buffer->type = (uint32_t)type;
+		buffer->bytes = requirements.size;
+		xgpu_vulkan_memory_counted(XGPU_MEMORY_LT2, buffer->type, (int64_t)buffer->bytes);
+	}
+	else
+	{
+		char why[96];
+
+		snprintf(why, sizeof(why), "an allocation of %llu MB for the effects' structures failed",
+			(unsigned long long)(requirements.size >> 20));
+		xgpu_vulkan_memory_log(why);
+		buffer->memory = VK_NULL_HANDLE;
+	}
+	if (!buffer->memory ||
 		effects.bind_buffer(effects.device, buffer->buffer, buffer->memory, 0) != VK_SUCCESS ||
 		(host && effects.map_memory(effects.device, buffer->memory, 0, VK_WHOLE_SIZE, 0, &buffer->mapped) !=
 			VK_SUCCESS))
 	{
 		effects.destroy_buffer(effects.device, buffer->buffer, NULL);
 		if (buffer->memory)
+		{
+			xgpu_vulkan_memory_counted(XGPU_MEMORY_LT2, buffer->type, -(int64_t)buffer->bytes);
 			effects.free_memory(effects.device, buffer->memory, NULL);
+		}
 		memset(buffer, 0, sizeof(*buffer));
 		return 0;
 	}
@@ -405,7 +428,10 @@ static void effects_buffer_free(struct effects_buffer *buffer)
 	if (buffer->buffer && effects.destroy_buffer)
 		effects.destroy_buffer(effects.device, buffer->buffer, NULL);
 	if (buffer->memory && effects.free_memory)
+	{
+		xgpu_vulkan_memory_counted(XGPU_MEMORY_LT2, buffer->type, -(int64_t)buffer->bytes);
 		effects.free_memory(effects.device, buffer->memory, NULL);
+	}
 	memset(buffer, 0, sizeof(*buffer));
 }
 

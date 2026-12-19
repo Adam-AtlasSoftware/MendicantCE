@@ -35,6 +35,7 @@ are lane D's, read in the kernel (lt2_lights.glsl's lt2_still_row).
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 #define LT2_MOVERS_STATE_BYTES ((uint32_t)LT2_PROBES_WORDS * 4u)
 /* the first buffer: the window's block, then each shape's record (lt/lt2_movers_shapes.glsl's LT2_SHAPE_LIGHT_AT:

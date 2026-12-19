@@ -67,6 +67,8 @@ work recorded so far and returns its number, xgpu_vulkan_wait waits for it.
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
 
+#include "xgpu_vulkan_memory.h"
+
 /* depth kept reversed (above) */
 #define XGPU_VULKAN_REVERSED_DEPTH 1
 
@@ -1263,6 +1265,26 @@ every frame: the device's own memory the CPU writes through the BAR (a
 resizable BAR's, its heap's budget having room), -1 where there is none
 (the host's memory) */
 int xgpu_vulkan_bar_type(VkDeviceSize bytes);
+/* what holds the device's memory (xgpu_vulkan_memory.h): bytes of a memory
+type of the device's (an index of its memory types) taken (> 0) or given
+back (< 0) by a use, for a user of the device that allocates its own; the
+use the core's allocations made on this thread count under, the last
+returned; each use's bytes and the device-local heap's budget said in the
+log (why: what it is said for) */
+void xgpu_vulkan_memory_counted(int use, uint32_t type, int64_t bytes);
+int xgpu_vulkan_memory_use(int use);
+void xgpu_vulkan_memory_log(const char *why);
+/* (the stream) a map prepared: the memory said, and again at its 300th frame, ended by
+xgpu_vulkan_memory_frame_end at each frame's end */
+void xgpu_vulkan_memory_map_prepared(void);
+void xgpu_vulkan_memory_frame_end(void);
+/* the same made counted under a use (xgpu_vulkan_lt2_counted.h names them
+for lt2's files) */
+struct xgpu_vulkan_image *xgpu_vulkan_image_create_for(int use, const struct xgpu_vulkan_image_description *description);
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_for(int use, uint32_t size);
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device_for(int use, uint32_t size);
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror_for(int use, uint32_t size);
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic_for(int use, uint32_t size);
 void xgpu_vulkan_rt_destroy(void);
 /* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): the device it makes its
 images, pipelines and sets on, and the pipeline cache */

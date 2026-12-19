@@ -106,6 +106,7 @@ lights (none may be lost: the stress check of no caps).
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 /* Frame-lane helper in xgpu_vulkan_lt2.c for submitting air mark + air lighting
  * onto the dedicated async compute queue (returns 0 on fallback). */

@@ -308,6 +308,10 @@ struct rt_buffer
 	struct rt_block *block;
 	VkDeviceSize offset, taken;
 	int host_cached;
+	/* a buffer of memory of its own (block NULL): the memory type and the
+	bytes it counts for (xgpu_vulkan_memory_counted) */
+	uint32_t type;
+	VkDeviceSize bytes;
 };
 
 struct rt_mesh
@@ -926,8 +930,20 @@ static VkDeviceSize rt_block_take(struct rt_block *block, VkDeviceSize size, VkD
 	return VK_WHOLE_SIZE;
 }
 
-/* a new block of the memory type (NULL if it cannot be had) */
-static struct rt_block *rt_block_make(uint32_t type)
+/* a refused allocation of the queries' said in the log, with what holds the
+device's memory */
+static void rt_allocation_failed(VkDeviceSize bytes)
+{
+	char why[96];
+
+	snprintf(why, sizeof(why), "a ray query allocation of %llu MB failed", (unsigned long long)(bytes >> 20));
+	xgpu_vulkan_memory_log(why);
+}
+
+/* a new block of the memory type (NULL if it cannot be had); a refusal said in
+the log unless quiet (a bar block's: the type's own is asked for next, as the
+core's bar memory falls back to the host's) */
+static struct rt_block *rt_block_make(uint32_t type, int quiet)
 {
 	VkMemoryAllocateFlagsInfo flags;
 	VkMemoryAllocateInfo allocate;
@@ -945,6 +961,8 @@ static struct rt_block *rt_block_make(uint32_t type)
 	allocate.memoryTypeIndex = type;
 	if (rt.allocate(rt.device, &allocate, NULL, &block->memory) != VK_SUCCESS)
 	{
+		if (!quiet)
+			rt_allocation_failed(RT_BLOCK_BYTES);
 		free(block);
 		return NULL;
 	}
@@ -965,6 +983,7 @@ static struct rt_block *rt_block_make(uint32_t type)
 	}
 	block->next = rt.blocks;
 	rt.blocks = block;
+	xgpu_vulkan_memory_counted(XGPU_MEMORY_RT, type, (int64_t)RT_BLOCK_BYTES);
 	return block;
 }
 
@@ -980,13 +999,17 @@ static void rt_block_free(struct rt_block *block)
 			break;
 		}
 	}
+	xgpu_vulkan_memory_counted(XGPU_MEMORY_RT, block->type, -(int64_t)block->size);
 	rt.free_memory(rt.device, block->memory, NULL);
 	free(block->free);
 	free(block);
 }
 
 /* the buffer bound into a range of a block of the memory type (one made
-where none has room, if make), mapped where host asks it; 0 if none */
+where none has room, if make: RT_BLOCK_MAKE, or RT_BLOCK_TRY where a refusal
+is not said), mapped where host asks it; 0 if none */
+#define RT_BLOCK_MAKE 1
+#define RT_BLOCK_TRY 2
 static int rt_block_bind(uint32_t type, int make, const VkMemoryRequirements *requirements, int host,
 	struct rt_buffer *buffer)
 {
@@ -1002,7 +1025,7 @@ static int rt_block_bind(uint32_t type, int make, const VkMemoryRequirements *re
 	}
 	if (!block && make)
 	{
-		block = rt_block_make(type);
+		block = rt_block_make(type, make == RT_BLOCK_TRY);
 		if (block && host && !block->mapped)
 			block = NULL;
 		else if (block && (offset = rt_block_take(block, requirements->size, alignment)) == VK_WHOLE_SIZE)
@@ -1091,12 +1114,13 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	{
 		bar = near ? xgpu_vulkan_bar_type(0) : -1;
 		if (bar >= 0 && (requirements.memoryTypeBits & (1u << bar)) &&
-			rt_block_bind((uint32_t)bar, xgpu_vulkan_bar_type(RT_BLOCK_BYTES) == bar, &requirements, host, buffer))
+			rt_block_bind((uint32_t)bar, xgpu_vulkan_bar_type(RT_BLOCK_BYTES) == bar ? RT_BLOCK_TRY : 0, &requirements,
+				host, buffer))
 		{
 			result = VK_SUCCESS;
 			chosen_type = bar;
 		}
-		else if (type >= 0 && rt_block_bind((uint32_t)type, 1, &requirements, host, buffer))
+		else if (type >= 0 && rt_block_bind((uint32_t)type, RT_BLOCK_MAKE, &requirements, host, buffer))
 		{
 			result = VK_SUCCESS;
 			chosen_type = type;
@@ -1130,6 +1154,7 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	}
 	if (result != VK_SUCCESS)
 	{
+		rt_allocation_failed(allocate.allocationSize);
 		rt.destroy_buffer(rt.device, buffer->buffer, NULL);
 		memset(buffer, 0, sizeof(*buffer));
 		return 0;
@@ -1149,6 +1174,12 @@ static int rt_buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host,
 	buffer->size = size;
 	buffer->host_cached = host && chosen_type >= 0 &&
 		(rt.memory.memoryTypes[chosen_type].propertyFlags & cached_coherent) == cached_coherent;
+	if (chosen_type >= 0)
+	{
+		buffer->type = (uint32_t)chosen_type;
+		buffer->bytes = allocate.allocationSize;
+		xgpu_vulkan_memory_counted(XGPU_MEMORY_RT, buffer->type, (int64_t)buffer->bytes);
+	}
 	return 1;
 }
 
@@ -1172,7 +1203,11 @@ static void rt_buffer_free(struct rt_buffer *buffer)
 		}
 	}
 	else if (buffer->memory)
+	{
+		if (buffer->bytes)
+			xgpu_vulkan_memory_counted(XGPU_MEMORY_RT, buffer->type, -(int64_t)buffer->bytes);
 		rt.free_memory(rt.device, buffer->memory, NULL);
+	}
 	memset(buffer, 0, sizeof(*buffer));
 }
 

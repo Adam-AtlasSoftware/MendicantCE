@@ -28,6 +28,7 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 #define PRIM_POOLS 8
 #define PRIM_POOL_SETS 16

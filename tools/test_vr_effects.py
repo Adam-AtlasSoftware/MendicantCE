@@ -254,7 +254,11 @@ static int xgpu_texture_decode_level(const struct xgpu_texture_description *desc
     return 1;
 }
 static void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image) { image->destroyed = 1; }
+/* (the store's own call, which counts the memory as the store's: a thickness is the store's, never the
+core's own call) */
 static struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
+{ (void)description; abort(); }
+static struct xgpu_vulkan_image *store_image_create(const struct xgpu_vulkan_image_description *description)
 { (void)description; return &images[made++]; }
 static void xgpu_vulkan_image_upload(struct xgpu_vulkan_image *image, int a, int b, int c, int d, int e, uint32_t width,
     uint32_t height, int f, const void *texels, uint32_t pitch, int g)

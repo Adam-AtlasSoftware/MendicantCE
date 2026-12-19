@@ -2,6 +2,7 @@
 until its last submission completes, without a GPU wait or an early reset. */
 #include "../vulkan/xgpu_vulkan.c"
 #include "../vulkan/xgpu_vulkan_gpu.c"
+#include "../vulkan/xgpu_vulkan_memory.c"
 /* (the masked clears' shaders, which the core draws with) */
 #include "../vulkan/xgpu_vulkan_post_shaders.c"
 #include <assert.h>

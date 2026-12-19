@@ -36,6 +36,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 #define VISIBILITY_TESTS (LT2_BUFFER_OWN_EFFECTS + 1)
 #define VISIBILITY_COUNTS (LT2_BUFFER_OWN_EFFECTS + 3)

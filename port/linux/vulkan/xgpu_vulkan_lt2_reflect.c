@@ -36,6 +36,7 @@ word a pixel.
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 /* the selection's threshold: the least luminance of a pixel's specular
 albedo (linear: the share of the reflected light the compose shows) whose

@@ -52,6 +52,7 @@ options' gamma) first, where the setting is not 1.
 #include "xgpu_vulkan_galaxy.h"
 #include "xgpu_vulkan_kernel_times.h"
 #include "xgpu_vulkan_loading.h"
+#include "xgpu_vulkan_memory.h"
 #include "xgpu_vulkan_pacing.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_post.h"
@@ -1080,6 +1081,9 @@ struct allocation
 	VkDeviceMemory memory;
 	VkDeviceSize offset, size;
 	/* a dedicated allocation (block NULL): its memory is its own */
+	/* its memory type, and the use it is counted under (memory_count) */
+	uint32_t type;
+	int use, counted;
 };
 
 /* ---------- resources */
@@ -2007,9 +2011,115 @@ static int memory_type(uint32_t bits, VkMemoryPropertyFlags wanted, VkMemoryProp
 	return -1;
 }
 
-static int memory_dedicated(VkDeviceSize size, uint32_t type, struct allocation *allocation)
+/* ---------- what holds the device's memory (xgpu_vulkan_memory.h)
+
+Each allocation of the core's (an image's, a buffer's, a block's part) is
+counted under the use the thread says (xgpu_vulkan_memory_use) while it is
+made, and given back as it is released. Counting only: nothing is made, put
+aside or moved because of it. */
+
+static struct xgpu_memory_counts memory_counts;
+static _Thread_local int memory_use_now;
+
+/* the device-local heap's budget and what the game uses of it
+(VK_EXT_memory_budget): 1, or 0 and the heap's size as the budget */
+static int memory_heap_budget(uint64_t *budget, uint64_t *usage)
+{
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT told;
+	VkPhysicalDeviceMemoryProperties2 properties;
+	uint32_t heap, largest = UINT32_MAX;
+
+	*budget = *usage = 0;
+	for (heap = 0; heap < vk.memory_properties.memoryHeapCount; heap++)
+		if ((vk.memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+			(largest == UINT32_MAX || vk.memory_properties.memoryHeaps[heap].size >
+			vk.memory_properties.memoryHeaps[largest].size))
+			largest = heap;
+	if (largest == UINT32_MAX)
+		return 0;
+	*budget = vk.memory_properties.memoryHeaps[largest].size;
+	if (!vk.memory_budget)
+		return 0;
+	memset(&told, 0, sizeof(told));
+	told.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+	memset(&properties, 0, sizeof(properties));
+	properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+	properties.pNext = &told;
+	vkGetPhysicalDeviceMemoryProperties2(vk.physical, &properties);
+	/* (a driver that tells a budget of 0 tells none: the heap's size, as where it cannot be asked) */
+	if (!told.heapBudget[largest])
+		return 0;
+	*budget = told.heapBudget[largest];
+	*usage = told.heapUsage[largest];
+	return 1;
+}
+
+void xgpu_vulkan_memory_counted(int use, uint32_t type, int64_t bytes)
+{
+	if (type >= vk.memory_properties.memoryTypeCount)
+		return;
+	xgpu_memory_count(&memory_counts, use, (vk.memory_properties.memoryTypes[type].propertyFlags &
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0, bytes);
+}
+
+int xgpu_vulkan_memory_use(int use)
+{
+	int last = memory_use_now;
+
+	memory_use_now = use;
+	return last;
+}
+
+void xgpu_vulkan_memory_log(const char *why)
+{
+	char text[768];
+	uint64_t budget, usage, blocks = 0;
+	const struct block *block;
+	int told = memory_heap_budget(&budget, &usage);
+
+	for (block = vk.blocks; block; block = block->next)
+		blocks += block->size;
+	xgpu_memory_format(&memory_counts, why, told, usage, budget, blocks, text, sizeof(text));
+	host_logf(HOST_LOG_INFO, "%s", text);
+}
+
+/* the frames after a map's preparation until the memory is said again (what the first frames make:
+the lighting's images), 0 when none is to be */
+static uint32_t memory_frames;
+
+void xgpu_vulkan_memory_map_prepared(void)
+{
+	xgpu_vulkan_memory_log("the map prepared");
+	memory_frames = 300;
+}
+
+void xgpu_vulkan_memory_frame_end(void)
+{
+	if (memory_frames && !--memory_frames)
+		xgpu_vulkan_memory_log("the map's 300th frame");
+}
+
+/* an allocation counted under the thread's use, and given back */
+static void memory_count(struct allocation *allocation)
+{
+	allocation->use = memory_use_now;
+	allocation->counted = 1;
+	xgpu_vulkan_memory_counted(allocation->use, allocation->type, (int64_t)allocation->size);
+}
+
+static void memory_uncount(struct allocation *allocation)
+{
+	if (allocation->counted)
+		xgpu_vulkan_memory_counted(allocation->use, allocation->type, -(int64_t)allocation->size);
+	allocation->counted = 0;
+}
+
+/* device memory made and not counted (a block's whole), said in the log if
+the device refuses it */
+static int memory_allocate(VkDeviceSize size, uint32_t type, struct allocation *allocation)
 {
 	VkMemoryAllocateInfo info;
+	char why[96];
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -2017,8 +2127,21 @@ static int memory_dedicated(VkDeviceSize size, uint32_t type, struct allocation 
 	info.memoryTypeIndex = type;
 	memset(allocation, 0, sizeof(*allocation));
 	if (!check(vkAllocateMemory(vk.device, &info, NULL, &allocation->memory), "vkAllocateMemory"))
+	{
+		snprintf(why, sizeof(why), "an allocation of %llu MB failed", (unsigned long long)(size >> 20));
+		xgpu_vulkan_memory_log(why);
 		return 0;
+	}
 	allocation->size = size;
+	allocation->type = type;
+	return 1;
+}
+
+static int memory_dedicated(VkDeviceSize size, uint32_t type, struct allocation *allocation)
+{
+	if (!memory_allocate(size, type, allocation))
+		return 0;
+	memory_count(allocation);
 	return 1;
 }
 
@@ -2092,6 +2215,8 @@ static int memory_for(const VkMemoryRequirements *requirements, struct allocatio
 				allocation->memory = block->memory;
 				allocation->offset = start;
 				allocation->size = requirements->size;
+				allocation->type = block->type;
+				memory_count(allocation);
 				{
 					VkDeviceSize before = start - range->offset;
 					VkDeviceSize after = range->offset + range->size - (start + requirements->size);
@@ -2115,7 +2240,7 @@ static int memory_for(const VkMemoryRequirements *requirements, struct allocatio
 		{
 			struct allocation whole;
 
-			if (!memory_dedicated(BLOCK_SIZE, (uint32_t)type, &whole))
+			if (!memory_allocate(BLOCK_SIZE, (uint32_t)type, &whole))
 			{
 				free(block);
 				return 0;
@@ -2132,11 +2257,41 @@ static int memory_for(const VkMemoryRequirements *requirements, struct allocatio
 
 static void memory_release(struct allocation *allocation)
 {
+	memory_uncount(allocation);
 	if (allocation->block)
 		block_free_insert(allocation->block, allocation->offset, allocation->size);
 	else if (allocation->memory)
 		vkFreeMemory(vk.device, allocation->memory, NULL);
 	memset(allocation, 0, sizeof(*allocation));
+}
+
+/* HALO_VULKAN_TEST_ALLOC_FAIL=1: the device asked, as it is made, for the whole of its largest
+device-local heap (the most a vkAllocateMemory may ask), to see the line said for a refusal on a
+card (its vkAllocateMemory and its heap budget, not a stand-in). The driver's budget for the game is
+less than the heap (an RTX 2060's 5742 MB of its 6144), and it refuses. The type asked is one of that
+heap's device-local ones, not protected nor AMD's device-coherent memory, which ask for more */
+static void memory_test_refusal(void)
+{
+	const VkMemoryPropertyFlags special = VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD;
+	struct allocation asked;
+	uint32_t type, chosen = UINT32_MAX;
+	VkDeviceSize most = 0;
+
+	for (type = 0; type < vk.memory_properties.memoryTypeCount; type++)
+	{
+		VkMemoryPropertyFlags flags = vk.memory_properties.memoryTypes[type].propertyFlags;
+		uint32_t heap = vk.memory_properties.memoryTypes[type].heapIndex;
+
+		if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(flags & special) &&
+			vk.memory_properties.memoryHeaps[heap].size > most)
+		{
+			most = vk.memory_properties.memoryHeaps[heap].size;
+			chosen = type;
+		}
+	}
+	/* (a device that gave it: given back) */
+	if (chosen != UINT32_MAX && memory_dedicated(most, chosen, &asked))
+		memory_release(&asked);
 }
 
 /* a buffer of its own memory, host-visible (mapped) or device-local */
@@ -2256,6 +2411,8 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 		if (vkAllocateMemory(vk.device, &allocate, NULL, &memory->memory) == VK_SUCCESS)
 		{
 			memory->size = requirements.size;
+			memory->type = (uint32_t)type;
+			memory_count(memory);
 			if (vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) == VK_SUCCESS)
 			{
 				bar_mapped = 1;
@@ -2265,6 +2422,7 @@ static int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, Vk
 				memory_release(memory);
 		}
 		else
+			/* (refused: the host's memory instead, as before; not a failure, so not logged as one) */
 			memory->memory = VK_NULL_HANDLE;
 		type = -1;
 	}
@@ -7346,6 +7504,53 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 	buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	buffer->usage = BUFFER_USAGE | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 	buffer->size = size;
+	return buffer;
+}
+
+/* ---------- the memory of a use's images and buffers (xgpu_vulkan_memory.h) */
+
+struct xgpu_vulkan_image *xgpu_vulkan_image_create_for(int use, const struct xgpu_vulkan_image_description *description)
+{
+	int last = xgpu_vulkan_memory_use(use);
+	struct xgpu_vulkan_image *image = xgpu_vulkan_image_create(description);
+
+	xgpu_vulkan_memory_use(last);
+	return image;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_for(int use, uint32_t size)
+{
+	int last = xgpu_vulkan_memory_use(use);
+	struct xgpu_vulkan_buffer *buffer = xgpu_vulkan_buffer_create(size);
+
+	xgpu_vulkan_memory_use(last);
+	return buffer;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device_for(int use, uint32_t size)
+{
+	int last = xgpu_vulkan_memory_use(use);
+	struct xgpu_vulkan_buffer *buffer = xgpu_vulkan_buffer_create_device(size);
+
+	xgpu_vulkan_memory_use(last);
+	return buffer;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror_for(int use, uint32_t size)
+{
+	int last = xgpu_vulkan_memory_use(use);
+	struct xgpu_vulkan_buffer *buffer = xgpu_vulkan_buffer_create_mirror(size);
+
+	xgpu_vulkan_memory_use(last);
+	return buffer;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic_for(int use, uint32_t size)
+{
+	int last = xgpu_vulkan_memory_use(use);
+	struct xgpu_vulkan_buffer *buffer = xgpu_vulkan_buffer_create_bar_dynamic(size);
+
+	xgpu_vulkan_memory_use(last);
 	return buffer;
 }
 
@@ -14530,6 +14735,14 @@ static int device_has_extension(const char *name)
 	return found;
 }
 
+/* whether the heaps' budgets may be asked (memory_heap_budget): VK_EXT_memory_budget on the device,
+and vkGetPhysicalDeviceMemoryProperties2 to ask with. The extension is not enabled: a driver that has
+it fills the structure for the physical device whatever the device was made with */
+static int memory_budget_present(void)
+{
+	return vkGetPhysicalDeviceMemoryProperties2 && device_has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+}
+
 /* the driver's (VK_DRIVER_ID_*) */
 static VkDriverId driver_id(void)
 {
@@ -16716,6 +16929,9 @@ xgpu_vulkan_bar_type), in the device's own memory where the CPU can
 write all of it, a heap larger than the old 256 MB window, and where the
 host's memory isn't the device's already (not an integrated GPU).
 debug.vulkan_bar_uploads, on by default; off, neither) */
+	vk.memory_budget = memory_budget_present();
+	if (getenv("HALO_VULKAN_TEST_ALLOC_FAIL") && atoi(getenv("HALO_VULKAN_TEST_ALLOC_FAIL")))
+		memory_test_refusal();
 	vk.bar_type = -1;
 	vk.ring_size = RING_SIZE_DEFAULT;
 	vk.uma = vk.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
@@ -16747,8 +16963,6 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 				break;
 			}
 		}
-		vk.memory_budget = vk.bar_type >= 0 && vkGetPhysicalDeviceMemoryProperties2 &&
-			device_has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		if (vk.bar_type >= 0)
 		{
 			VkDeviceSize bar_heap_size = vk.memory_properties.memoryHeaps[

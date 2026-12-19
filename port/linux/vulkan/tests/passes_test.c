@@ -31,6 +31,7 @@ lights' cells' upload put aside before a draw that reads them).
 
 #include "../xgpu_vulkan.c"
 #include "../xgpu_vulkan_gpu.c"
+#include "../xgpu_vulkan_memory.c"
 #include "../xgpu_vulkan_post.c"
 #include "../xgpu_vulkan_post_shaders.c"
 #include "../xgpu_vulkan_inspect_shader.c"
@@ -326,11 +327,23 @@ static void VKAPI_CALL fake_end_query(VkCommandBuffer command, VkQueryPool pool,
 /* (debug.pass_times: never) */
 int host_pass_times;
 
+/* the last information line said */
+static char logged_info[1024];
+
+static void memory_balance(void);
+
 void host_logf(int priority, const char *format, ...)
 {
-	(void)format;
+	va_list arguments;
+
 	if (priority == HOST_LOG_ERROR)
 		capability_errors++;
+	if (priority == HOST_LOG_INFO)
+	{
+		va_start(arguments, format);
+		vsnprintf(logged_info, sizeof(logged_info), format, arguments);
+		va_end(arguments);
+	}
 }
 
 void host_fatal(const char *format, ...)
@@ -4072,6 +4085,12 @@ static void discards_test(void)
 		xgpu_vulkan_image_destroy(made);
 	}
 
+	/* the device's memory counted by use (xgpu_vulkan_memory.h): what an image or a
+	buffer takes is counted as it is made and given back as the garbage is freed,
+	whether its memory is its own or a part of a block, so the counts are as they
+	were; a refused allocation is said in the log */
+	memory_balance();
+
 	for (index = 0; index < SLOTS; index++)
 	{
 		free(vk.slots[index].secondaries);
@@ -4788,6 +4807,421 @@ static void transfers_test(void)
 	memset(&aside_target, 0, sizeof(aside_target));
 	memset(&aside_other, 0, sizeof(aside_other));
 	memset(&aside_other_depth, 0, sizeof(aside_other_depth));
+}
+
+static VkResult VKAPI_CALL memory_refuse(VkDevice device, const VkMemoryAllocateInfo *info,
+	const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+	(void)device; (void)info; (void)allocator;
+	*memory = VK_NULL_HANDLE;
+	return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+/* (HALO_VULKAN_TEST_ALLOC_FAIL's request: a size its type's heap can hold, VUID-VkMemoryAllocateInfo-pAllocateInfo-01713) */
+static uint32_t memory_refused_type;
+
+static VkResult VKAPI_CALL memory_refuse_in_heap(VkDevice device, const VkMemoryAllocateInfo *info,
+	const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+	(void)device; (void)allocator;
+	assert(info->memoryTypeIndex < vk.memory_properties.memoryTypeCount);
+	assert(info->allocationSize <=
+		vk.memory_properties.memoryHeaps[vk.memory_properties.memoryTypes[info->memoryTypeIndex].heapIndex].size);
+	memory_refused_type = info->memoryTypeIndex;
+	*memory = VK_NULL_HANDLE;
+	return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+/* (the ray queries' bar memory refused, the host's given) */
+static VkResult VKAPI_CALL memory_refuse_bar(VkDevice device, const VkMemoryAllocateInfo *info,
+	const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+	if (info->memoryTypeIndex == 1)
+		return memory_refuse(device, info, allocator, memory);
+	return discards_allocate_memory(device, info, allocator, memory);
+}
+
+static VkDeviceAddress VKAPI_CALL memory_buffer_address(VkDevice device, const VkBufferDeviceAddressInfo *info)
+{
+	(void)device; (void)info;
+	return 0x10000;
+}
+
+/* (the device's extensions: VK_EXT_memory_budget where memory_budget_listed) */
+static int memory_budget_listed;
+
+static VkResult VKAPI_CALL memory_extensions(VkPhysicalDevice physical, const char *layer, uint32_t *count,
+	VkExtensionProperties *properties)
+{
+	(void)physical; (void)layer;
+	if (properties && *count >= 2)
+	{
+		memset(properties, 0, 2 * sizeof(*properties));
+		snprintf(properties[0].extensionName, sizeof(properties[0].extensionName), "VK_KHR_swapchain");
+		snprintf(properties[1].extensionName, sizeof(properties[1].extensionName), "%s",
+			memory_budget_listed ? VK_EXT_MEMORY_BUDGET_EXTENSION_NAME : "VK_KHR_maintenance5");
+	}
+	*count = 2;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL memory_free(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *allocator)
+{
+	(void)device; (void)memory; (void)allocator;
+}
+
+static void VKAPI_CALL memory_destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
+{
+	(void)device; (void)image; (void)allocator;
+}
+
+static void VKAPI_CALL memory_destroy_view(VkDevice device, VkImageView view, const VkAllocationCallbacks *allocator)
+{
+	(void)device; (void)view; (void)allocator;
+}
+
+static void VKAPI_CALL memory_budget_zero(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2 *properties)
+{
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT *told = properties->pNext;
+
+	(void)physical;
+	memset(told->heapBudget, 0, sizeof(told->heapBudget));
+	memset(told->heapUsage, 0, sizeof(told->heapUsage));
+}
+
+static void VKAPI_CALL memory_budget_told(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2 *properties)
+{
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT *told = properties->pNext;
+
+	(void)physical;
+	/* (the smaller device-local heap's, and the largest's) */
+	told->heapBudget[0] = 900ull << 20;
+	told->heapUsage[0] = 800ull << 20;
+	told->heapBudget[1] = 5000ull << 20;
+	told->heapUsage[1] = 1000ull << 20;
+}
+
+static VkResult VKAPI_CALL memory_create_buffer(VkDevice device, const VkBufferCreateInfo *info,
+	const VkAllocationCallbacks *allocator, VkBuffer *buffer)
+{
+	(void)device; (void)info; (void)allocator;
+	*buffer = (VkBuffer)(uintptr_t)900;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL memory_buffer_requirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements *requirements)
+{
+	(void)device; (void)buffer;
+	requirements->size = 256;
+	requirements->alignment = 16;
+	requirements->memoryTypeBits = 3;
+}
+
+static VkResult VKAPI_CALL memory_bind_buffer(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+	VkDeviceSize offset)
+{
+	(void)device; (void)buffer; (void)memory; (void)offset;
+	return VK_SUCCESS;
+}
+
+static unsigned char memory_mapped[4096];
+
+static VkResult VKAPI_CALL memory_map(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+	VkMemoryMapFlags flags, void **mapped)
+{
+	(void)device; (void)memory; (void)offset; (void)size; (void)flags;
+	*mapped = memory_mapped;
+	return VK_SUCCESS;
+}
+
+static void VKAPI_CALL memory_destroy_buffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator)
+{
+	(void)device; (void)buffer; (void)allocator;
+}
+
+static int64_t memory_total(int use)
+{
+	return memory_counts.bytes[use][0] + memory_counts.bytes[use][1];
+}
+
+static void memory_all_zero(void)
+{
+	int use;
+
+	for (use = 0; use < XGPU_MEMORY_USES; use++)
+		assert(memory_total(use) == 0);
+}
+
+static void memory_balance(void)
+{
+	struct xgpu_vulkan_image_description description;
+	struct xgpu_vulkan_image *made;
+	struct allocation own, part;
+	VkMemoryRequirements small;
+	struct rt_block *block;
+
+	memset(&memory_counts, 0, sizeof(memory_counts));
+	vk.memory_properties.memoryTypeCount = 2;
+	/* (the host's type first, so that a type left unset is not the device's) */
+	vk.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	vk.memory_properties.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	vkCreateImage = discards_create_image;
+	vkGetImageMemoryRequirements = discards_requirements;
+	vkAllocateMemory = discards_allocate_memory;
+	vkBindImageMemory = discards_bind;
+	vkFreeMemory = memory_free;
+	vkDestroyImage = memory_destroy_image;
+	vkDestroyImageView = memory_destroy_view;
+	memset(&description, 0, sizeof(description));
+	description.type = XGPU_VULKAN_IMAGE_2D;
+	description.format = XGPU_VULKAN_FORMAT_D24S8;
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	description.width = 64;
+	description.height = 48;
+	vk.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+	vk.transient = 0;
+
+	/* an image of its own memory (the stub's requirements are 64 MB), under the
+	use asked for and under the core's by default; the use is put back */
+	vk.serial = 5;
+	vk.completed = 0;
+	made = xgpu_vulkan_image_create(&description);
+	assert(made && memory_counts.bytes[XGPU_MEMORY_CORE][1] == 64 * 1024 * 1024);
+	xgpu_vulkan_image_destroy(made);
+	/* (the GPU has not passed it yet: still counted, until the garbage is freed) */
+	assert(memory_counts.bytes[XGPU_MEMORY_CORE][1] == 64 * 1024 * 1024);
+	vk.completed = 5;
+	garbage_collect();
+	memory_all_zero();
+	made = xgpu_vulkan_image_create_for(XGPU_MEMORY_LT2, &description);
+	assert(made && memory_counts.bytes[XGPU_MEMORY_LT2][1] == 64 * 1024 * 1024 && !memory_total(XGPU_MEMORY_CORE));
+	assert(xgpu_vulkan_memory_use(XGPU_MEMORY_CORE) == XGPU_MEMORY_CORE);
+	xgpu_vulkan_image_destroy(made);
+	garbage_collect();
+	memory_all_zero();
+
+	/* a part of a block: the part is counted, the block is not, and the part given
+	back is not counted again */
+	memset(&small, 0, sizeof(small));
+	small.size = 1024 * 1024;
+	small.alignment = 256;
+	small.memoryTypeBits = 2;
+	memset(&part, 0, sizeof(part));
+	xgpu_vulkan_memory_use(XGPU_MEMORY_TEXTURES);
+	assert(memory_for(&small, &part) && part.block);
+	xgpu_vulkan_memory_use(XGPU_MEMORY_CORE);
+	assert(memory_counts.bytes[XGPU_MEMORY_TEXTURES][1] == 1024 * 1024 && !memory_total(XGPU_MEMORY_CORE));
+	memory_release(&part);
+	memory_all_zero();
+	memory_release(&part);
+	memory_all_zero();
+	assert(memory_counts.bytes[XGPU_MEMORY_TEXTURES][0] == 0);
+
+	/* memory in the host's type goes to the host's count */
+	memset(&own, 0, sizeof(own));
+	assert(memory_dedicated(3 * 1024 * 1024, 0, &own));
+	assert(memory_counts.bytes[XGPU_MEMORY_CORE][0] == 3 * 1024 * 1024 && !memory_counts.bytes[XGPU_MEMORY_CORE][1]);
+	memory_release(&own);
+	memory_all_zero();
+	/* (given back once, however often it is asked) */
+	assert(memory_dedicated(2 * 1024 * 1024, 0, &own));
+	memory_uncount(&own);
+	memory_uncount(&own);
+	memory_all_zero();
+	memory_release(&own);
+	memory_all_zero();
+
+	/* a refused allocation says so, with the uses' bytes; nothing is counted */
+	vkAllocateMemory = memory_refuse;
+	logged_info[0] = 0;
+	assert(!memory_dedicated(512ull * 1024 * 1024, 1, &own));
+	assert(strstr(logged_info, "vulkan: device memory: an allocation of 512 MB failed:"));
+	memory_all_zero();
+
+	/* HALO_VULKAN_TEST_ALLOC_FAIL's request: the whole of the largest device-local heap (a smaller one
+	beside it, and a host one larger), of a type of that heap's (the first of them protected, which is not
+	asked), said when refused */
+	vk.memory_properties.memoryHeapCount = 3;
+	vk.memory_properties.memoryHeaps[0].size = 1ull << 30;
+	vk.memory_properties.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+	vk.memory_properties.memoryHeaps[1].size = 6ull << 30;
+	vk.memory_properties.memoryHeaps[1].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+	vk.memory_properties.memoryHeaps[2].size = 32ull << 30;
+	vk.memory_properties.memoryHeaps[2].flags = 0;
+	vk.memory_properties.memoryTypeCount = 4;
+	vk.memory_properties.memoryTypes[0].heapIndex = 2;
+	vk.memory_properties.memoryTypes[1].heapIndex = 0;
+	vk.memory_properties.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+		VK_MEMORY_PROPERTY_PROTECTED_BIT;
+	vk.memory_properties.memoryTypes[2].heapIndex = 1;
+	vk.memory_properties.memoryTypes[3].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	vk.memory_properties.memoryTypes[3].heapIndex = 1;
+	vkAllocateMemory = memory_refuse_in_heap;
+	memory_refused_type = UINT32_MAX;
+	logged_info[0] = 0;
+	memory_test_refusal();
+	assert(memory_refused_type == 3);
+	assert(strstr(logged_info, "vulkan: device memory: an allocation of 6144 MB failed:"));
+	/* (the line's heap: the largest device-local one's size where no budget is told, the smaller's not taken) */
+	vk.memory_budget = 0;
+	xgpu_vulkan_memory_log("x");
+	assert(strstr(logged_info, "x: the heap's 6144 MB (no budget told)"));
+	/* (a driver's budget of 0 tells none; one that tells it is the largest heap's, its usage too) */
+	vk.memory_budget = 1;
+	vkGetPhysicalDeviceMemoryProperties2 = memory_budget_zero;
+	xgpu_vulkan_memory_log("x");
+	assert(strstr(logged_info, "x: the heap's 6144 MB (no budget told)"));
+	vkGetPhysicalDeviceMemoryProperties2 = memory_budget_told;
+	xgpu_vulkan_memory_log("x");
+	assert(strstr(logged_info, "x: 1000 of 5000 MB used (budget)"));
+	vk.memory_budget = 0;
+	vkGetPhysicalDeviceMemoryProperties2 = NULL;
+	vk.memory_properties.memoryTypeCount = 2;
+	vk.memory_properties.memoryTypes[0].heapIndex = 0;
+	memset(&vk.memory_properties.memoryTypes[2], 0, 2 * sizeof(vk.memory_properties.memoryTypes[2]));
+	/* (the budgets asked only of a device with VK_EXT_memory_budget, and with the call to ask them) */
+	vkEnumerateDeviceExtensionProperties = memory_extensions;
+	memory_budget_listed = 0;
+	vkGetPhysicalDeviceMemoryProperties2 = memory_budget_told;
+	assert(!memory_budget_present());
+	memory_budget_listed = 1;
+	assert(memory_budget_present());
+	vkGetPhysicalDeviceMemoryProperties2 = NULL;
+	assert(!memory_budget_present());
+	vkEnumerateDeviceExtensionProperties = NULL;
+
+	/* a map prepared: the memory said, and again at its 300th frame, once */
+	{
+		int frame;
+
+		logged_info[0] = 0;
+		xgpu_vulkan_memory_map_prepared();
+		assert(strstr(logged_info, "the map prepared"));
+		logged_info[0] = 0;
+		for (frame = 1; frame < 300; frame++)
+			xgpu_vulkan_memory_frame_end();
+		assert(!logged_info[0]);
+		xgpu_vulkan_memory_frame_end();
+		assert(strstr(logged_info, "the map's 300th frame"));
+		logged_info[0] = 0;
+		for (frame = 0; frame < 1000; frame++)
+			xgpu_vulkan_memory_frame_end();
+		assert(!logged_info[0]);
+	}
+	memory_all_zero();
+	vkAllocateMemory = discards_allocate_memory;
+	logged_info[0] = 0;
+	memory_test_refusal();
+	assert(!logged_info[0]);
+	memory_all_zero();
+
+	/* the ray queries' blocks: counted whole as they are made, given back as they
+	are freed; a block the device refuses says so */
+	rt.memory.memoryTypeCount = 1;
+	rt.allocate = (PFN_vkAllocateMemory)discards_allocate_memory;
+	rt.free_memory = (PFN_vkFreeMemory)memory_free;
+	block = rt_block_make(0, 0);
+	assert(block && memory_counts.bytes[XGPU_MEMORY_RT][0] + memory_counts.bytes[XGPU_MEMORY_RT][1] == RT_BLOCK_BYTES);
+	rt_block_free(block);
+	memory_all_zero();
+	rt.allocate = (PFN_vkAllocateMemory)memory_refuse;
+	logged_info[0] = 0;
+	assert(!rt_block_make(0, 0));
+	assert(strstr(logged_info, "vulkan: device memory: a ray query allocation of"));
+	memory_all_zero();
+	/* a bar block refused is the fallback's: not said, the buffer in a block of the host's type (an
+	RT_HOST_NEAR buffer, the bar type 1 refused) */
+	rt.memory.memoryTypeCount = 2;
+	rt.memory.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	rt.memory.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	rt.allocate = (PFN_vkAllocateMemory)memory_refuse_bar;
+	rt.create_buffer = memory_create_buffer;
+	rt.requirements = memory_buffer_requirements;
+	rt.bind = memory_bind_buffer;
+	rt.map = memory_map;
+	rt.destroy_buffer = memory_destroy_buffer;
+	rt.buffer_address = memory_buffer_address;
+	vk.bar_type = 1;
+	vk.memory_budget = 0;
+	{
+		struct rt_buffer kept;
+
+		logged_info[0] = 0;
+		assert(rt_buffer_make(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &kept));
+		assert(!logged_info[0] && kept.block && kept.block->type == 0 && kept.mapped);
+		assert(memory_counts.bytes[XGPU_MEMORY_RT][0] == RT_BLOCK_BYTES && !memory_counts.bytes[XGPU_MEMORY_RT][1]);
+		rt_buffer_free(&kept);
+		rt_block_free(rt.blocks);
+		memory_all_zero();
+	}
+	vk.bar_type = -1;
+	rt.memory.memoryTypeCount = 1;
+	/* a buffer of the queries' own memory (not a block's range): its bytes given back as it is freed */
+	{
+		struct rt_buffer own_buffer;
+
+		memset(&own_buffer, 0, sizeof(own_buffer));
+		own_buffer.memory = (VkDeviceMemory)(uintptr_t)5;
+		own_buffer.type = 1;
+		own_buffer.bytes = 3 * 1024 * 1024;
+		xgpu_vulkan_memory_counted(XGPU_MEMORY_RT, 1, (int64_t)own_buffer.bytes);
+		assert(memory_total(XGPU_MEMORY_RT) == 3 * 1024 * 1024);
+		rt_buffer_free(&own_buffer);
+		memory_all_zero();
+	}
+
+	/* the core's buffers, each made under a use and the use put back, whatever the buffer's memory: the
+	device's (type 1), the host's (type 0) and, as the mirror's, bar memory (counted as it is made) */
+	{
+		int kind;
+
+		vkCreateBuffer = memory_create_buffer;
+		vkGetBufferMemoryRequirements = memory_buffer_requirements;
+		vkBindBufferMemory = memory_bind_buffer;
+		vkMapMemory = memory_map;
+		vkDestroyBuffer = memory_destroy_buffer;
+		vkAllocateMemory = discards_allocate_memory;
+		vk.properties.limits.maxStorageBufferRange = 1u << 20;
+		vk.serial = 9;
+		for (kind = 0; kind < 6; kind++)
+		{
+			struct xgpu_vulkan_buffer *buffer = NULL;
+
+			vk.bar_uploads = kind == 5 ? BAR_MIRROR : 0;
+			vk.bar_type = kind == 5 ? 0 : -1;
+			vk.completed = 0;
+			xgpu_vulkan_memory_use(XGPU_MEMORY_TEXTURES);
+			switch (kind)
+			{
+			case 0: buffer = xgpu_vulkan_buffer_create_for(XGPU_MEMORY_LT2, 256); break;
+			case 1: buffer = xgpu_vulkan_buffer_create_device_for(XGPU_MEMORY_LT2, 256); break;
+			case 2: buffer = xgpu_vulkan_buffer_create_mirror_for(XGPU_MEMORY_LT2, 256); break;
+			case 3: buffer = xgpu_vulkan_buffer_create_bar_dynamic_for(XGPU_MEMORY_LT2, 256); break;
+			case 4: buffer = xgpu_vulkan_buffer_create(256); break;
+			default: buffer = xgpu_vulkan_buffer_create_mirror_for(XGPU_MEMORY_LT2, 256); break;
+			}
+			assert(buffer);
+			assert(memory_use_now == XGPU_MEMORY_TEXTURES);
+			/* (counted under the use asked for, in the memory's own kind; the sentinel's own, here the
+			texture store's, for the plain call) */
+			if (kind == 4)
+				assert(memory_total(XGPU_MEMORY_TEXTURES) == 256 && !memory_total(XGPU_MEMORY_LT2));
+			else
+				assert(memory_total(XGPU_MEMORY_LT2) == 256 && !memory_total(XGPU_MEMORY_TEXTURES));
+			assert(!memory_total(XGPU_MEMORY_CORE));
+			assert(kind == 1 ? memory_counts.bytes[XGPU_MEMORY_LT2][1] == 256 : memory_counts.bytes[
+				kind == 4 ? XGPU_MEMORY_TEXTURES : XGPU_MEMORY_LT2][0] == 256);
+			xgpu_vulkan_buffer_destroy(buffer);
+			vk.completed = 9;
+			garbage_collect();
+			memory_all_zero();
+			xgpu_vulkan_memory_use(XGPU_MEMORY_CORE);
+		}
+		vk.bar_uploads = 0;
+		vk.bar_type = -1;
+	}
 }
 
 int main(void)

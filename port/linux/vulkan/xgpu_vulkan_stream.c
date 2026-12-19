@@ -11225,6 +11225,7 @@ static void stream_frame_end(void *context)
 	spacing tools/load_benchmark.py reads as the frames' times after a load) */
 	if (stream.trace_frames)
 		host_load_trace("vulkan.frame.end", "");
+	xgpu_vulkan_memory_frame_end();
 	if (stream.after_frames && !--stream.after_frames)
 	{
 		struct xgpu_vulkan_texture_statistics textures;
@@ -11496,6 +11497,7 @@ static uint32_t stream_prepared(void *context)
 		host_logf(HOST_LOG_INFO, "vulkan: map preparation made %llu pipelines (%llu total)",
 			(unsigned long long)made_pipelines,
 			(unsigned long long)xgpu_vulkan_pipeline_count());
+		xgpu_vulkan_memory_map_prepared();
 		stream.preparing = 0;
 		stream.prepared = 1;
 		xgpu_vulkan_pipelines_in_play(1);

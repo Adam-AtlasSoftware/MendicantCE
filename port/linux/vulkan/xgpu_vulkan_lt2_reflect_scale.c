@@ -34,6 +34,7 @@ them at once, on one frame.
 
 #include <stdlib.h>
 #include <string.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 /* (lt/lt2_reflect_scale.glsl's) */
 #define LT2_SCALE_MATERIALS 4096u

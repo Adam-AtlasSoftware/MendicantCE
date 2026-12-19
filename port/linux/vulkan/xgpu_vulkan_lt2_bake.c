@@ -161,6 +161,7 @@ meanwhile; a full bake when there are too many.
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "xgpu_vulkan_lt2_counted.h"
 
 /* (xgpu_vulkan_rt.c's rt_store_* section: lane C's) */
 uint32_t xgpu_vulkan_rt_store_lattice(uint32_t most, uint64_t *made);

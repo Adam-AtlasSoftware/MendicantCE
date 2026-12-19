@@ -328,6 +328,17 @@ static unsigned int coverage_pass(const struct entry *entry)
 		XGPU_TEXTURE_COVERAGE_PASS(entry->channels);
 }
 
+/* an image of the texture store's, its memory counted as the store's
+(xgpu_vulkan_memory_log) */
+static struct xgpu_vulkan_image *store_image_create(const struct xgpu_vulkan_image_description *description)
+{
+	int last = xgpu_vulkan_memory_use(XGPU_MEMORY_TEXTURES);
+	struct xgpu_vulkan_image *image = xgpu_vulkan_image_create(description);
+
+	xgpu_vulkan_memory_use(last);
+	return image;
+}
+
 /* the texture's image, made for its description */
 static struct xgpu_vulkan_image *xbox_texture_make(struct entry *entry)
 {
@@ -360,7 +371,7 @@ static struct xgpu_vulkan_image *xbox_texture_make(struct entry *entry)
 	if (!made.levels)
 		made.levels = 1;
 	made.channels = entry->channels & ~XGPU_TEXTURE_COVERAGE_MASK;
-	return xgpu_vulkan_image_create(&made);
+	return store_image_create(&made);
 }
 
 /* ---------- ASTC */
@@ -1262,7 +1273,7 @@ static void thickness_land(struct xgpu_vulkan_thickness_job *job)
 	made.height = job->height;
 	made.depth_or_layers = 1;
 	made.levels = 1;
-	entry->thickness = xgpu_vulkan_image_create(&made);
+	entry->thickness = store_image_create(&made);
 	if (!entry->thickness)
 		return;
 	xgpu_vulkan_image_upload(entry->thickness, 0, 0, 0, 0, 0, job->width, job->height, 1, job->thickness,
@@ -1411,7 +1422,7 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 		made.height = height;
 		made.depth_or_layers = 1;
 		made.levels = stage->levels > 1 ? (stage->levels < most ? stage->levels : most) : 1;
-		entry->image = xgpu_vulkan_image_create(&made);
+		entry->image = store_image_create(&made);
 		entry->description.width = width;
 		entry->description.height = height;
 		entry->description.levels = stage->levels;
