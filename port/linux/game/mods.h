@@ -34,6 +34,7 @@ struct sound_permutation;
 struct bitmap_data;
 struct vertex_buffer;
 struct structure_bsp;
+struct mod_skin_vertex;
 
 /* ---------- prototypes/PORT_MODS.C (the platform layer's: port_mods.h) */
 
@@ -215,5 +216,9 @@ void mod_models_tags_unloaded(boolean give_back);
 /* (custom_edition_part_palette) the nodes a mod's part of a model of many
 nodes is drawn with, by its vertex buffer: their count, 0 for any other */
 short mod_models_part_palette(struct vertex_buffer const *vertex_buffer, byte const **nodes);
+/* (the renderers) a part of a mod's model with a rig and a skin
+(<model>.skin, mod_skins.h), by its vertex buffer: its vertices' four joints
+and weights of the rig's bones, and their count; NULL for any other part */
+struct mod_skin_vertex const *mod_models_part_skin(struct vertex_buffer const *vertex_buffer, long *count);
 
 #endif

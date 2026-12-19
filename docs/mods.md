@@ -12,7 +12,8 @@ for every machine, so they still agree.)
 
 The game's code is `port/linux/game/mods.c` (with `mod_sounds.c`,
 `mod_bitmaps.c`, `mod_strings.c` and `mod_models.c`, one for each kind of
-tag) and `port/linux/src/port_mods.c` (the mods folder and its files).
+tag, and `mod_rigs.c`, a model's rig) and `port/linux/src/port_mods.c` (the
+mods folder and its files).
 
 ## A mod's folder
 
@@ -382,6 +383,118 @@ made for.
 - Every model made from a file is kept until the map changes, a file edited
   and read again by `mods_reload` too, and counts against the mods' memory.
 
+### Rigs
+
+A model can have helper bones beside its nodes: a forearm's twist, a
+deltoid, a knee's volume, a pouch that swings. The game never sees one. Its
+nodes, markers, animations and collision stay the map's; each draw of a
+model works out each helper from the nodes as that draw poses them, by the
+rules of the model's rig, a file beside the model's tag file in the same
+mod:
+
+```
+mods/
+  hd_chief/
+    mod.toml
+    tags/
+      characters/cyborg/cyborg.gbxmodel
+      characters/cyborg/cyborg.rig.json
+```
+
+```json
+{ "version": 1,
+  "bones": [
+    {"name": "l forearm twist", "parent": "bip01 l forearm",
+     "bind": [1, 0, 0, 0.21,  0, 1, 0, 0.05,  0, 0, 1, 0.52]},
+    {"name": "l deltoid", "parent": "bip01 l clavicle", "bind": [...]},
+    {"name": "l pouch", "parent": "bip01 pelvis", "bind": [...]}
+  ],
+  "helpers": [
+    {"bone": "l forearm twist", "type": "twist", "source": "bip01 l forearm",
+     "child": "bip01 l hand", "axis": "x", "helper_axis": "y", "fraction": 0.5},
+    {"bone": "l deltoid", "type": "copy_rotation", "source": "bip01 l upperarm",
+     "fraction": 0.5, "axes": "xyz", "space": "local"},
+    {"bone": "l pouch", "type": "spring", "stiffness": 260, "damping": 14,
+     "gravity": 1, "limit_deg": 6, "length": 0.02, "axis": "y"}
+  ] }
+```
+
+- `bones` are the helpers, each after its parent (one of the model's nodes,
+  by its name, or a helper before it), with its frame in the model's bind
+  pose: `bind`, 3 rows of x, y, z and the translation, in world units. The
+  model's own nodes come first, as the map has them; their names are not
+  case-sensitive.
+- `helpers` are the rules, at most one a helper. A helper with no rule
+  follows its parent. Each starts where its parent carries it, and its rule
+  then turns it about its own origin (a `driven` helper also moves and
+  scales in its own frame):
+
+| Type | Fields | Result |
+| --- | --- | --- |
+| `copy_rotation` | `source`, `fraction` (1), `axes` (`"xyz"`), `space` (`"local"`, the source's own bind frame, or `"parent"`, its parent's) | A fraction of the source's rotation away from its bind pose relative to its parent (by its shortest arc; with fewer than three axes, its XYZ Euler angles on those axes) |
+| `twist` | `source`, `child`, `axis` (the child's, `"x"`), `helper_axis` (the helper's own, `axis`), `fraction` (1) | A fraction of the child's twist about `axis` relative to the source (the swing and twist split), about `helper_axis` |
+| `aim` | `target` (a bone, or `"camera"`), `axis`, `fraction`, `limit_deg` | The helper's `axis` turned towards the target by the shortest arc, limited, then a fraction of it |
+| `look_at` | as `aim`, and `up` | As `aim`, the `up` axis kept as near as it can be to where its parent carries it |
+| `driven` | `driver`: `{"bone", "angle": axis, "range_deg"}`, `{"function": "A"`-`"D", "range"}` (the object's function) or `{"distance": [bone, bone], "range"}`; `translate`, `rotate_deg` (XYZ Euler), `scale`, `curve` (`"linear"`, `"smoothstep"`) | The driver's value placed in its range (0 to 1, held at the ends), through the curve, gives that part of the translation, rotation and scale |
+| `spring` | `stiffness` (100, 1/s^2), `damping` (10, 1/s; `stiffness` / 14400 + `damping` / 60 under 4, for its steps to be stable), `gravity` (0, a fraction of the game's), `limit_deg` (0: none), `length` (0.05 world units), `axis` (`"x"`), `drive` (`{"function", "rotate_deg"}`) | The helper's tip (`length` along `axis`) is a damped spring towards where its parent carries it, damped against that point's own velocity: steady motion carries it along, accelerations swing it. The helper turns to point at the tip, at most `limit_deg` from where its parent carries it |
+
+- A `"comment"` key is taken anywhere, a `driver`'s and a `drive`'s too.
+  `version` is 1, and every `fraction` is 0 to 1. A rig whose rules name a
+  bone the model has not, name a key their type has not, give one of the
+  model's nodes a rule, give a helper two rules, or read each other in a
+  cycle is left out (`debug.txt` and the console say why), and the model
+  plays without it.
+- Springs move on the game's clock, never the frame's, in steps of a
+  120th of a second (a paused game holds them still; the same frames give
+  the same pose). They step once a frame from the object's own pose; its
+  other draws (a reflection, a shadow, the first-person legs) carry them as
+  their pose carries their parents. A frame takes at most 32 steps (a
+  longer hitch moves the clock on without them). They start again where
+  their parent carries them when the object jumps 2 world units, is not
+  drawn for half a second, or the clock goes back more than a tick (a
+  checkpoint's revert); a step back of less, as a pause ends, holds them.
+- A rig changes nothing the machines of a network game agree on: it reads
+  the nodes as they are drawn, and its springs are the renderer's.
+- The rules are those of Blender's constraints (Copy Rotation, a
+  Transformation's swing and twist, Damped Track, Track To), so a rig can be
+  made and checked in Blender.
+
+The game's code is `port/linux/game/mod_rigs.c`. A rig is read and checked
+as its model is made or read again, and its memory counts against the mods'
+memory; the helpers are worked out for each draw once the renderers
+skin to them (the Vulkan renderer's helper-bone skinning). Until then a
+model's vertices are skinned to its own nodes, two a vertex, as before.
+
+### Skins
+
+A model with a rig can weigh its vertices on four of its bones, its nodes'
+and its helpers', where the model's tag file has two of its nodes a vertex:
+a skin, a file beside the model's tag file in the same mod
+(`characters/cyborg/cyborg.skin`). It is binary, little-endian:
+
+- `MSKN`, the version (2 bytes, 1), 2 bytes of 0, the parts' count (4 bytes);
+- for each part, in the model file's order (its geometries, then their
+  parts), its vertices' count (4 bytes), then for each vertex its four
+  joints (2 bytes each: a node's index, or a helper's, numbered after the
+  nodes in the rig's order) and their weights (a byte each, summing to 255;
+  a joint of no weight is 0).
+
+A skin whose parts or vertices are not the model's, whose joints are not
+the rig's bones, or whose weights do not sum to 255 is left out (`debug.txt`
+and the console say why), and so is a skin beside a model with no rig: the
+model is then skinned to its nodes as its tag file has them. A skin is read
+again when its file or the rig changes.
+
+```
+mods: 1 of the models with their skins, 0 skins left out
+```
+
+The game's code is `port/linux/game/mod_skins.c`, which also skins a part's
+vertices on the CPU, the reference a renderer's skinning is checked
+against. The renderers draw a skinned part to its four joints from the
+Vulkan renderer's helper-bone skinning on; until then the skin is read and
+checked, and nothing is drawn differently.
+
 ### Shaders
 
 A model's parts can be drawn with a shader of every group Halo PC has but
@@ -413,6 +526,7 @@ mods: 66 HUD placements scaled to draw larger bitmaps at the map's size
 mods: 354 bitmaps from their files (354 new), 0 given back, 6 left out
 mods: 313 sounds from their files (313 new), 0 given back, 2 left out
 mods: 4 models from their files (4 new), 0 given back, 1 left out
+mods: 1 of the models with their rigs, 0 rigs left out
 ```
 
 ## How it operates

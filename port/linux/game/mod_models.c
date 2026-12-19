@@ -43,6 +43,13 @@ The map's model tag takes the made model's definition in place, so every
 object that holds the tag keeps holding it, and its own comes back when the
 file goes. A model made is kept until the map goes, its buffers with it, as
 a frame may still draw from it.
+
+A model may have a rig beside it, tags\...\name.rig.json of the same mod
+(mod_rigs.c): helper bones it may be skinned to besides its nodes, and a
+skin, tags\...\name.skin (mod_skins.c): its vertices' four joints of the
+rig's bones. Each is checked against the model (the map's nodes, its parts'
+vertices) as it is made or read again; one that fails a check is left out,
+and the model played without it. Nothing a machine simulates reads either.
 */
 
 /* ---------- headers */
@@ -60,6 +67,8 @@ a frame may still draw from it.
 #include "rasterizer/rasterizer_model_types.h"
 #include "tag_files/tag_groups.h"
 #include "mods.h"
+#include "mod_rigs.h"
+#include "mod_skins.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -79,6 +88,8 @@ tags\<its name>.model (the Xbox's) */
 #define GBXMODEL_FILE_EXTENSION ".gbxmodel"
 #define MODEL_FILE_EXTENSION ".model"
 #define GBXMODEL_GROUP_TAG 'mod2'
+/* a model's rig beside it: tags\<its name>.rig.json, of the same mod */
+#define RIG_FILE_EXTENSION ".rig.json"
 #define GBXMODEL_TAG_VERSION 5
 
 /* the sizes of a tag file's model, marker, marker instance, node, region,
@@ -314,6 +325,24 @@ struct mod_model
 	unsigned long geometry_size;
 	boolean geometry_contiguous;
 	unsigned long kept_bytes;
+	/* its rig (NULL: none), and the file it was read from (its path, size
+	and modification time) */
+	struct mod_rig *rig;
+	char *rig_path;
+	unsigned long rig_size;
+	unsigned long rig_stamp[2];
+	/* the mods' memory its rig and its skin hold */
+	unsigned long rig_bytes;
+	unsigned long skin_bytes;
+	/* its skin (NULL: none): its parts' vertices' four joints and weights,
+	of its rig's bones (<model>.skin, mod_skins.c), and its file's path,
+	size and modification time */
+	struct mod_skin *skin;
+	char *skin_path;
+	unsigned long skin_size;
+	unsigned long skin_stamp[2];
+	/* the rig's bones it was read against (0: no rig) */
+	short skin_bones;
 };
 
 /* a model of the map drawn from a file: the map's own definition, given
@@ -1260,6 +1289,15 @@ static void mod_model_free(
 		free(made->shaders);
 	if (made->palettes)
 		free(made->palettes);
+	if (made->rig)
+		mod_rig_delete(made->rig);
+	if (made->rig_path)
+		free(made->rig_path);
+	mods_memory_give(made->rig_bytes + made->skin_bytes);
+	if (made->skin)
+		mod_skin_delete(made->skin);
+	if (made->skin_path)
+		free(made->skin_path);
 	free(made);
 
 	return;
@@ -1798,6 +1836,223 @@ static struct mod_model *model_kept(
 	return NULL;
 }
 
+/* a matrix as the vertex shader's node constants have it (rasterizer_xbox.c's
+node_matrix_constants): rows of x, y, z and the translation */
+static void rig_matrix_rows(
+	real_matrix4x3 const *matrix,
+	float rows[12])
+{
+	real scale = matrix->scale;
+
+	rows[0] = scale * matrix->forward.i;
+	rows[1] = scale * matrix->left.i;
+	rows[2] = scale * matrix->up.i;
+	rows[3] = matrix->position.x;
+	rows[4] = scale * matrix->forward.j;
+	rows[5] = scale * matrix->left.j;
+	rows[6] = scale * matrix->up.j;
+	rows[7] = matrix->position.y;
+	rows[8] = scale * matrix->forward.k;
+	rows[9] = scale * matrix->left.k;
+	rows[10] = scale * matrix->up.k;
+	rows[11] = matrix->position.z;
+
+	return;
+}
+
+/* The rig of the model made `made` read from its file `file` (NULL with
+*reason if it fails a check), against the map's nodes. */
+static struct mod_rig *model_rig_read(
+	struct mod_model const *made,
+	long file,
+	unsigned long size,
+	char *reason,
+	unsigned long reason_size)
+{
+	struct mod_rig_node nodes[MOD_RIG_NODES_MAXIMUM];
+	struct mod_rig *rig = NULL;
+	enum mod_rig_status status;
+	char *text;
+	short node_count = (short)MIN(made->model.nodes.count, MOD_RIG_NODES_MAXIMUM);
+	short node_index;
+
+	csstrncpy(reason, "it cannot be read", reason_size);
+	if (size > MOD_RIG_FILE_MAXIMUM_SIZE)
+	{
+		csstrncpy(reason, "it is larger than a rig may be (1 MB)", reason_size);
+		return NULL;
+	}
+	text = malloc(size + 1);
+	if (!text || !port_mods_file_read(file, 0, text, size))
+	{
+		if (text)
+			free(text);
+		return NULL;
+	}
+	for (node_index = 0; node_index < node_count; node_index++)
+	{
+		struct model_node const *node = TAG_BLOCK_GET_ELEMENT(&made->model.nodes, node_index, struct model_node);
+		real_matrix4x3 bind;
+
+		/* (a node's frame in the model's bind pose: its default inverse's
+		inverse, as the game skins with it) */
+		matrix4x3_inverse(&node->runtime_default_inverse_matrix, &bind);
+		nodes[node_index].name = node->name;
+		nodes[node_index].parent = VALID_INDEX(node->parent_node_index, node_index) ? node->parent_node_index : -1;
+		rig_matrix_rows(&bind, nodes[node_index].bind);
+	}
+	rig = mod_rig_new(nodes, node_count, text, size, &status, reason, reason_size);
+	free(text);
+
+	return rig;
+}
+
+/* The rig of the model made `made` brought up to date with its file beside
+it (of the same mod), or let go if it has none; *refused is TRUE if a file
+it has was left out. */
+static void model_rig_update(
+	struct mod_model *made,
+	boolean *refused)
+{
+	long file = mods_tag_file_find(made->tag_index, RIG_FILE_EXTENSION);
+	unsigned long size = 0;
+	unsigned long stamp[2] = {0, 0};
+	char reason[256];
+
+	*refused = FALSE;
+	if (file != NONE && strcmp(port_mods_file_mod(file), port_mods_file_mod(made->file)))
+		file = NONE;
+	if (file != NONE && !port_mods_file_stamp(file, &size, stamp))
+		file = NONE;
+	/* (the rig read before, from the file as it is) */
+	if (file != NONE && made->rig_path && made->rig_size == size && made->rig_stamp[0] == stamp[0] &&
+		made->rig_stamp[1] == stamp[1] && !strcmp(made->rig_path, port_mods_file_path(file)))
+	{
+		/* (still left out, if it was) */
+		*refused = made->rig == NULL;
+		return;
+	}
+	if (made->rig)
+		mod_rig_delete(made->rig);
+	if (made->rig_path)
+		free(made->rig_path);
+	made->rig = NULL;
+	made->rig_path = NULL;
+	mods_memory_give(made->rig_bytes);
+	made->rig_bytes = 0;
+	if (file == NONE)
+		return;
+	made->rig_path = malloc(strlen(port_mods_file_path(file)) + 1);
+	if (!made->rig_path)
+		return;
+	strcpy(made->rig_path, port_mods_file_path(file));
+	made->rig_size = size;
+	made->rig_stamp[0] = stamp[0];
+	made->rig_stamp[1] = stamp[1];
+	made->rig = model_rig_read(made, file, size, reason, sizeof(reason));
+	if (made->rig && !mods_memory_take(mod_rig_size(made->rig)))
+	{
+		csstrncpy(reason, "the mods' tags already hold too much memory", sizeof(reason));
+		mod_rig_delete(made->rig);
+		made->rig = NULL;
+	}
+	made->rig_bytes = made->rig ? mod_rig_size(made->rig) : 0;
+	if (!made->rig)
+	{
+		error(_error_silent, "mods: %s left out: %s", made->rig_path, reason);
+		console_warning("mods: the rig of %s of %s left out (the model plays without it): %s",
+			tag_get_name(made->tag_index), port_mods_file_mod(file), reason);
+		*refused = TRUE;
+	}
+
+	return;
+}
+
+/* The skin of the model made `made` brought up to date with its file beside
+it (of the same mod, <model>.skin), or let go if it has none or the model
+has no rig; *refused is TRUE if a file it has was left out. */
+static void model_skin_update(
+	struct mod_model *made,
+	boolean *refused)
+{
+	long file = mods_tag_file_find(made->tag_index, MOD_SKIN_FILE_EXTENSION);
+	unsigned long size = 0;
+	unsigned long stamp[2] = {0, 0};
+	char const *reason = "it cannot be read";
+	long *counts;
+	unsigned char *bytes;
+	short bones = made->rig ? mod_rig_bone_count(made->rig) : 0;
+	long index;
+
+	*refused = FALSE;
+	if (file != NONE && strcmp(port_mods_file_mod(file), port_mods_file_mod(made->file)))
+		file = NONE;
+	if (file != NONE && !port_mods_file_stamp(file, &size, stamp))
+		file = NONE;
+	/* (read before, from the file as it is, for the rig as it is) */
+	if (file != NONE && made->skin_path && made->skin_size == size && made->skin_stamp[0] == stamp[0] &&
+		made->skin_stamp[1] == stamp[1] && !strcmp(made->skin_path, port_mods_file_path(file)) &&
+		made->skin_bones == bones)
+	{
+		*refused = made->skin == NULL;
+		return;
+	}
+	if (made->skin)
+		mod_skin_delete(made->skin);
+	if (made->skin_path)
+		free(made->skin_path);
+	made->skin = NULL;
+	made->skin_path = NULL;
+	mods_memory_give(made->skin_bytes);
+	made->skin_bytes = 0;
+	if (file == NONE)
+		return;
+	made->skin_path = malloc(strlen(port_mods_file_path(file)) + 1);
+	if (!made->skin_path)
+		return;
+	strcpy(made->skin_path, port_mods_file_path(file));
+	made->skin_size = size;
+	made->skin_stamp[0] = stamp[0];
+	made->skin_stamp[1] = stamp[1];
+	made->skin_bones = bones;
+	counts = malloc((size_t)made->part_count * sizeof(*counts) + 1);
+	bytes = size <= MOD_SKIN_FILE_MAXIMUM_SIZE ? malloc(size + 1) : NULL;
+	if (!made->rig)
+	{
+		reason = "the model has no rig";
+	}
+	else if (size > MOD_SKIN_FILE_MAXIMUM_SIZE)
+	{
+		reason = "it is larger than a skin may be (64 MB)";
+	}
+	else if (counts && bytes && port_mods_file_read(file, 0, bytes, size))
+	{
+		for (index = 0; index < made->part_count; index++)
+			counts[index] = made->parts[index].vertex_buffer.count;
+		made->skin = mod_skin_new(bytes, size, counts, made->part_count, bones, &reason);
+		if (made->skin && !mods_memory_take((unsigned long)mod_skin_size(made->skin)))
+		{
+			reason = "the mods' tags already hold too much memory";
+			mod_skin_delete(made->skin);
+			made->skin = NULL;
+		}
+		made->skin_bytes = made->skin ? (unsigned long)mod_skin_size(made->skin) : 0;
+	}
+	if (counts)
+		free(counts);
+	if (bytes)
+		free(bytes);
+	if (!made->skin)
+	{
+		error(_error_silent, "mods: %s left out: %s", made->skin_path, reason);
+		console_warning("mods: the skin of %s of %s left out (the model is skinned to its nodes): %s",
+			tag_get_name(made->tag_index), port_mods_file_mod(file), reason);
+		*refused = TRUE;
+	}
+
+	return;
+}
+
 /* ---------- public code */
 
 long mod_models_update(
@@ -1810,6 +2065,10 @@ long mod_models_update(
 	long removed_count = 0;
 	long refused_count = 0;
 	long played_count = 0;
+	long rig_count = 0;
+	long rig_refused_count = 0;
+	long skin_count = 0;
+	long skin_refused_count = 0;
 	boolean changed = FALSE;
 	long index;
 
@@ -1853,7 +2112,15 @@ long mod_models_update(
 			if (made)
 				made->file = file;
 			if (made && made == override->model)
+			{
+				boolean rig_refused;
+
+				model_rig_update(made, &rig_refused);
+				rig_refused_count += rig_refused;
+				model_skin_update(made, &rig_refused);
+				skin_refused_count += rig_refused;
 				continue;
+			}
 		}
 		if (file != NONE && !made)
 		{
@@ -1893,14 +2160,24 @@ long mod_models_update(
 		}
 		if (made)
 		{
+			boolean rig_refused;
+
 			model_plug(tag_index, override, made);
+			model_rig_update(made, &rig_refused);
+			rig_refused_count += rig_refused;
+			model_skin_update(made, &rig_refused);
+			skin_refused_count += rig_refused;
 		}
 		changed = TRUE;
 	}
 	for (index = 0; index < mod_models_globals.override_count; index++)
 	{
 		if (mod_models_globals.overrides[index].model)
+		{
 			played_count++;
+			rig_count += mod_models_globals.overrides[index].model->rig != NULL;
+			skin_count += mod_models_globals.overrides[index].model->skin != NULL;
+		}
 	}
 	/* (a map's are linked as its render starts: render_initialize_for_new_map;
 	a model whose parts are already linked is left as it is) */
@@ -1917,6 +2194,16 @@ long mod_models_update(
 			console_printf(FALSE, "mods: %ld models from their files (%ld new), %ld given back, %ld left out",
 				played_count, loaded_count, removed_count, refused_count);
 		}
+	}
+	if (rig_count || rig_refused_count)
+	{
+		error(_error_silent, "mods: %ld of the models with their rigs, %ld rigs left out", rig_count,
+			rig_refused_count);
+	}
+	if (skin_count || skin_refused_count)
+	{
+		error(_error_silent, "mods: %ld of the models with their skins, %ld skins left out", skin_count,
+			skin_refused_count);
 	}
 
 	return played_count;
@@ -1973,4 +2260,26 @@ short mod_models_part_palette(
 	}
 
 	return 0;
+}
+
+struct mod_skin_vertex const *mod_models_part_skin(
+	struct vertex_buffer const *vertex_buffer,
+	long *count)
+{
+	struct mod_model *made;
+
+	for (made = mod_models_globals.models; made; made = made->next)
+	{
+		long index;
+
+		if (!made->skin || !made->rig)
+			continue;
+		for (index = 0; index < made->part_count; index++)
+		{
+			if (&made->parts[index].vertex_buffer == vertex_buffer)
+				return mod_skin_part(made->skin, index, count);
+		}
+	}
+
+	return NULL;
 }
