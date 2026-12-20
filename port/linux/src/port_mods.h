@@ -34,6 +34,13 @@ long port_mods_played(void);
 any case, either slash) of the mods played on the map `map_name` (its
 file's name: "a10"), the one loaded last; -1 if none has it */
 long port_mods_file_find(const char *tag_file, const char *map_name);
+/* the map sidecars (map_sidecar.h) of the mods played on the map `map_name`:
+the regular files "<map>.prsx" of their maps folders (mods/<folder>/maps), in
+the load order. How many; and the one at `position` (0 to that many less 1):
+its path into path (size bytes) and its mod's folder name. 0 if there is no
+such sidecar or its path does not fit */
+long port_mods_sidecar_count(const char *map_name);
+int port_mods_sidecar(const char *map_name, long position, char *path, unsigned long size, const char **mod);
 /* a file's size and modification time now; 0 if it has gone */
 int port_mods_file_stamp(long file, unsigned long *size, unsigned long stamp[2]);
 /* reads size bytes of a file at offset into buffer (the Xbox's memory too);

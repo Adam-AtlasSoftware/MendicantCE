@@ -34,6 +34,7 @@ struct sound_permutation;
 struct bitmap_data;
 struct vertex_buffer;
 struct structure_bsp;
+struct structure_material;
 
 /* ---------- prototypes/PORT_MODS.C (the platform layer's: port_mods.h) */
 
@@ -41,6 +42,8 @@ long port_mods_scan(void);
 unsigned long port_mods_scans(void);
 long port_mods_played(void);
 long port_mods_file_find(char const *tag_file, char const *map_name);
+long port_mods_sidecar_count(char const *map_name);
+int port_mods_sidecar(char const *map_name, long position, char *path, unsigned long size, char const **mod);
 int port_mods_file_stamp(long file, unsigned long *size, unsigned long stamp[2]);
 int port_mods_file_read(long file, unsigned long offset, void *buffer, unsigned long size);
 int port_mods_path_stamp(char const *path, unsigned long *size, unsigned long stamp[2]);
@@ -77,6 +80,11 @@ void mods_tags_unloaded(void);
 scenario.c, scenario_switch_structure_bsp): a structure bsp of the map read
 where it loads, its lightmap layout known (mod_bitmaps_structure_bsp_read) */
 void mods_structure_bsp_read(short structure_bsp_index, struct structure_bsp const *structure_bsp);
+/* a structure bsp of the map read from the map, before anything of it is
+changed (cache_files.c's structure_bsp_read, before its light cards are fixed;
+a Custom Edition bsp's as its vertices are made): its structure fingerprint
+found, and its map sidecar bound, the first time a map (mod_sidecars.c) */
+void mods_structure_bsp_fingerprint(long tag_index, struct structure_bsp const *structure_bsp);
 /* the console's (hs.c) */
 void mods_reload(void);
 void mods_enable(boolean enabled);
@@ -186,6 +194,14 @@ long mod_bitmaps_waiting_count(void);
 
 /* the structure bsp's lightmap layout fingerprint, and as text */
 unsigned long long mod_lightmap_fingerprint(struct structure_bsp const *structure_bsp);
+/* a 32-bit word into a fingerprint (FNV-1a, 64 bits, its bytes little-endian
+first: the sidecars' structure fingerprint is made the same way) */
+void mod_fingerprint_word(unsigned long long *hash, long word);
+/* whether a material's compressed vertices, then its lightmap vertices, are
+there to read, its surfaces among the bsp's (vertex sizes: the compressed
+environment vertex's and lightmap vertex's) */
+boolean mod_lightmap_material_readable(struct structure_bsp const *structure_bsp,
+	struct structure_material const *material, long vertex_size, long lightmap_vertex_size);
 void mod_lightmap_fingerprint_text(unsigned long long fingerprint, char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE]);
 /* the fingerprint a lightmap's layout file holds, lower case: FALSE if it
 holds none */
@@ -200,6 +216,39 @@ boolean mod_lightmap_page_luminance(struct bitmap_data const *bitmap, byte const
 the same picture), each reduced to the map's size and blurred */
 real mod_lightmap_page_correlation(real const *map_luminance, long map_width, long map_height,
 	real const *mod_luminance, long mod_width, long mod_height);
+
+/* ---------- prototypes/MOD_SIDECARS.C */
+
+/* "geo1-" and 16 hexadecimal digits */
+#define MOD_STRUCTURE_FINGERPRINT_TEXT_SIZE 22
+
+/* the map's sidecars (map_sidecar.h) of the mods played, opened and checked
+as the map loads (at_load); the set is kept until the map goes, and a change
+of the mods while it plays (mods_enable, the Mods menu) takes effect at the
+next map's load. How many are open */
+long mod_sidecars_update(boolean remove_all, boolean at_load);
+void mod_sidecars_tags_unloaded(void);
+/* a structure bsp of the map first read (mods_structure_bsp_fingerprint): its
+fingerprint found and the bsp bound to the last sidecar in the load order
+with sections made for it. Reads no section */
+void mod_sidecars_structure_bsp_fingerprint(long tag_index, struct structure_bsp const *structure_bsp);
+/* the structure fingerprint of a bsp: the data of it a sidecar's sections
+are made from (docs/mods.md), and as text */
+unsigned long long mod_structure_fingerprint(struct structure_bsp const *structure_bsp);
+void mod_structure_fingerprint_text(unsigned long long fingerprint, char text[MOD_STRUCTURE_FINGERPRINT_TEXT_SIZE]);
+/* the size a section of `type` (map_sidecar.h's fourcc) for the bsp inflates
+to, from the sidecar the bsp is bound to: FALSE if it has none */
+boolean mod_sidecars_section_size(short structure_bsp_index, unsigned long type, unsigned long long *size);
+/* that section inflated into buffer (its size's bytes) and its SHA-256 taken
+of the bytes as they are made, in one pass, from the file opened as the map
+loaded: map_sidecar.h's MAP_SIDECAR_OK, or what was wrong (the buffer's bytes
+are then not to be used). Any thread may read, until the map goes; with
+cancel, the read stops within a piece (256 KB) once another thread sets it
+(atomically), MAP_SIDECAR_ERROR_CANCELLED */
+int mod_sidecars_section_read(short structure_bsp_index, unsigned long type, void *buffer, int const *cancel);
+/* the sidecar a bsp's sections come from: its file's name and its mod's
+folder; FALSE if none */
+boolean mod_sidecars_structure_bsp_source(short structure_bsp_index, char const **leaf, char const **mod);
 
 /* ---------- prototypes/MOD_STRINGS.C */
 

@@ -393,6 +393,77 @@ only their four-stage maps: see
 [custom_edition_caches.md](custom_edition_caches.md).) As for every
 shader, it must be one the map has.
 
+### Map sidecars
+
+A mod can carry data for a map's structure BSPs that is not a tag: a map
+sidecar, `maps/<map>.prsx` in the mod's folder (`mods/enhanced/maps/a10.prsx`),
+the map's file name and nothing else in its name. It is read beside the
+player's own map, which it does not change, and only as the map loads. What
+the game draws from a sidecar is its consumers' (each says so); this part is
+how one is found, checked and bound.
+
+Each section of a sidecar is for one BSP, and says which by the BSP's
+structure fingerprint: `geo1-` and 16 hexadecimal digits, of exactly the BSP
+data the section is made from (its materials' surfaces and compressed
+vertices and lightmap vertices, and its collision vertices; nothing else of
+the map). `python3 tools/structure_fingerprint.py maps/a10.map` prints each
+BSP's. A section is taken only for a BSP whose fingerprint is the one it
+says, so a sidecar made for another build of the level, or for a map modded
+in those BSPs, is passed over, and an edit elsewhere in the map (its
+shaders, lightmap pages, other BSPs, header) leaves it bound. A Custom
+Edition map's BSPs have fingerprints too; the game's log says them.
+
+As the map loads, the game opens each mod's sidecar of the map (a regular
+file: a folder or a pipe of the name is left out, never waited on), checks
+its header and directory, and keeps it open until the map goes. It reads the
+last 32 in the load order (the log says how many before them it left out). As each BSP is first read,
+before anything of it is changed (a light card's texture coordinates, which
+follow the mods' bitmaps), its fingerprint is found and the BSP bound to the
+last mod in the load order that has sections for it made for it. Binding
+reads no section. The game's log has a line for each:
+
+```
+mods: map sidecar a10.prsx of enhanced on a10, bsp 3 (geo1-edd1b5848b4d9cfe): bound, 2 sections, 63104 KB
+mods: map sidecar a10.prsx of old on a10, bsp 3 (geo1-edd1b5848b4d9cfe): not this bsp's, its sections for it are made for geo1-0123456789abcdef
+```
+
+A sidecar for another build is passed over quietly, with that line; a
+malformed one is refused with a console warning. A section is read only by
+the consumer that uses it, in one pass: it is inflated into the consumer's
+memory and its SHA-256 taken of the bytes as they are made, so the bytes used
+are the bytes checked, and a section that is not its directory's is not used
+(its consumer draws the BSP as the map has it, and says so). A section no
+consumer uses is never read or hashed. Nothing is kept between runs. The
+sidecars are the ones the map loaded with: `mods_enable` and the Mods menu
+change them at the next map's load. `mods_list` says which BSPs have one.
+
+#### The file
+
+All numbers are little endian.
+
+| Part | Size | What it holds |
+| --- | --- | --- |
+| Header | 16 | `"PRSX"`, u32 format (2), u32 section count (1 to 4096), u32 flags (0) |
+| Directory | 76 each | one entry for each section, sorted by (type as a little-endian u32, BSP, collision version), each key once |
+| Sections | | each at its entry's offset, after the directory, none sharing a byte with another |
+
+A directory entry is a 4-character type, u16 BSP, u16 flags, u32 collision
+version (0 for the types the game knows), u64 offset, u64 size in the file,
+u64 size as it inflates (at most 1 GB), u64 the structure fingerprint of the
+BSP it is made for, and the 32 bytes of the SHA-256 of the section's bytes
+as they inflate. The flags are 0x0001, required (a build that does not know
+the section's type refuses the file), and 0xF000, the codec (0 stored: the
+two sizes are the same; 1 zlib); every other bit is 0. The types known now
+are `GEOM` (a BSP's render geometry) and `LMUV` (its lightmap coordinates);
+a section of another type that is not required is skipped. An empty section
+has no bytes, so it may be anywhere. The sections of
+the known types may inflate to at most 2 GB in all and, over 16 MB, to at
+most 64 times the file's size; a section that inflates past the size its
+entry gives is stopped there, and one whose stream does not end exactly at
+its last byte is refused. Every count, offset and size is checked against
+the file before it is used. `port/linux/src/map_sidecar.c` reads them, and
+`tools/test_map_sidecar.py` has a writer of the format.
+
 ## Making a mod
 
 1. Get the tags you want to change as tag files. `invader-extract` extracts

@@ -34,6 +34,8 @@ static void fill_information(const struct stat *st, struct posix_file_informatio
 	memset(information, 0, sizeof(*information));
 	if (S_ISDIR(st->st_mode))
 		information->flags |= _posix_file_is_directory;
+	if (S_ISREG(st->st_mode))
+		information->flags |= _posix_file_is_regular;
 	if (!(st->st_mode & S_IWUSR))
 		information->flags |= _posix_file_is_read_only;
 	split64((unsigned long long)st->st_size, &information->size_low, &information->size_high);

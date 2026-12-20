@@ -63,6 +63,7 @@ NO_BUILD_TESTS = [
     "tools/test_ci_plan.py", "tools/test_mcc_subtitles.py", "tools/test_render_manifest.py",
     "tools/test_preparation_coverage.py", "tools/test_loading_assets.py", "tools/test_rt2_bench.py",
     "tools/test_rt2_light_colour.py", "tools/test_color_filter.py",
+    "tools/test_map_sidecar.py",
 ]
 
 # The tests that read linux-x86_64's debug build, that job's (its Start the build's tests step)

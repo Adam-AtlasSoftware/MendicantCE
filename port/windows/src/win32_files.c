@@ -120,6 +120,8 @@ static void fill_information(DWORD attributes, DWORD size_low, DWORD size_high,
 	memset(information, 0, sizeof(*information));
 	if (attributes & FILE_ATTRIBUTE_DIRECTORY)
 		information->flags |= _posix_file_is_directory;
+	if (!(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)))
+		information->flags |= _posix_file_is_regular;
 	if (attributes & FILE_ATTRIBUTE_READONLY)
 		information->flags |= _posix_file_is_read_only;
 	information->size_low = size_low;

@@ -98,6 +98,17 @@ static void fingerprint_word(
 	return;
 }
 
+/* (a sidecar's structure fingerprint is made of the same words:
+mod_sidecars.c) */
+void mod_fingerprint_word(
+	unsigned long long *hash,
+	long word)
+{
+	fingerprint_word(hash, word);
+
+	return;
+}
+
 /* whether the material's compressed vertices, then its lightmap vertices,
 are there to read, its surfaces among the bsp's */
 static boolean material_readable(
@@ -265,6 +276,15 @@ static void luminance_blur(
 }
 
 /* ---------- public code */
+
+boolean mod_lightmap_material_readable(
+	struct structure_bsp const *structure_bsp,
+	struct structure_material const *material,
+	long vertex_size,
+	long lightmap_vertex_size)
+{
+	return material_readable(structure_bsp, material, vertex_size, lightmap_vertex_size);
+}
 
 unsigned long long mod_lightmap_fingerprint(
 	struct structure_bsp const *structure_bsp)

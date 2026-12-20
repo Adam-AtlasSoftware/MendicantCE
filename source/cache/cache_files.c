@@ -1609,6 +1609,23 @@ static boolean structure_bsp_reference_valid(
 	return TRUE;
 }
 
+/* port: a bsp just read and checked, before anything of it is changed (its
+light cards' texture coordinates, scenario_structure_bsp_load, which follow
+the mods' bitmaps): its structure fingerprint, and its map sidecar
+(port/linux/game/mod_sidecars.c). One put back from its copy was read so
+first. A Custom Edition bsp's, which has no compressed vertices yet, as they
+are made (custom_edition_geometry.c) */
+static void structure_bsp_read_fingerprint(
+	struct scenario_structure_bsp_reference *reference)
+{
+	if (!custom_edition_cache_tags_loaded())
+	{
+		mods_structure_bsp_fingerprint(
+			reference->structure_bsp.index,
+			((struct cache_file_structure_bsp_header *)reference->base_address)->base_address);
+	}
+}
+
 /* port: the bsp read to where it loads and checked, or put back from its
 copy (structure_bsp_cache.c), read and checked as the map loaded */
 static boolean structure_bsp_read(
@@ -1700,6 +1717,7 @@ static boolean structure_bsp_read(
 		return FALSE;
 	}
 	halo_load_trace("bsp.validate.end", NULL); /* port: loading measurement */
+	structure_bsp_read_fingerprint(reference);
 	structure_bsp_cache_keep(reference);
 
 	return TRUE;

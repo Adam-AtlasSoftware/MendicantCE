@@ -50,6 +50,7 @@ at startup whether to play them anyway, turn those named off, or quit
 #include "port_config.h"
 #include "port_mods.h"
 #include "loading_screen.h"
+#include "map_sidecar.h"
 #include "posix.h"
 #include "tomlc17.h"
 
@@ -82,6 +83,15 @@ the renderer watches (memory_watch.c) */
 #define TOML_CHARACTER_LENGTH 6
 
 /* ---------- structures */
+
+/* a file of a mod's maps folder that is named for a map's sidecar
+(map_sidecar_name_is): its mod, its file's name and path */
+struct port_mod_sidecar
+{
+	long mod;
+	char leaf[128];
+	char path[MAXIMUM_PATH_LENGTH];
+};
 
 /* the mods a mod names (by their ids or folders) */
 struct mod_names
@@ -142,6 +152,9 @@ static struct
 	long file_count;
 	long file_capacity;
 	long buckets[FILE_BUCKET_COUNT];
+	struct port_mod_sidecar *sidecars;
+	long sidecar_count;
+	long sidecar_capacity;
 	long folder_count;
 	unsigned long scans;
 	int full_reported;
@@ -286,6 +299,14 @@ static void files_dispose(void)
 	port_mods.file_capacity = 0;
 	for (index = 0; index < FILE_BUCKET_COUNT; index++)
 		port_mods.buckets[index] = -1;
+}
+
+static void sidecars_dispose(void)
+{
+	free(port_mods.sidecars);
+	port_mods.sidecars = NULL;
+	port_mods.sidecar_count = 0;
+	port_mods.sidecar_capacity = 0;
 }
 
 /* text cut short where it ends in part of a UTF-8 character */
@@ -917,6 +938,62 @@ static void files_list(long mod, const char *path, const char *key, int depth)
 	posix_directory_close(directory);
 }
 
+/* the regular files of the mod's maps folder that end in .prsx (which map's
+each is, is asked later: map_sidecar_name_is); a folder, a pipe or a device
+of the name is not listed, so never opened */
+static void sidecars_list(long mod, const char *path)
+{
+	void *directory = posix_directory_open(path);
+	char name[256];
+
+	if (!directory)
+		return;
+	while (posix_directory_next(directory, name, sizeof(name)))
+	{
+		struct port_mod_sidecar *sidecar;
+		struct posix_file_information information;
+		size_t length = strlen(name);
+
+		if (name[0] == '.' || length < 6 || length >= sizeof(sidecar->leaf) ||
+			!(name[length - 5] == '.' && lower(name[length - 4]) == 'p' && lower(name[length - 3]) == 'r' &&
+			lower(name[length - 2]) == 's' && lower(name[length - 1]) == 'x'))
+		{
+			continue;
+		}
+		if (port_mods.sidecar_count == port_mods.sidecar_capacity)
+		{
+			long capacity = port_mods.sidecar_capacity ? port_mods.sidecar_capacity * 2 : 16;
+			struct port_mod_sidecar *grown = realloc(port_mods.sidecars, (size_t)capacity * sizeof(*grown));
+
+			if (!grown)
+				break;
+			port_mods.sidecars = grown;
+			port_mods.sidecar_capacity = capacity;
+		}
+		sidecar = &port_mods.sidecars[port_mods.sidecar_count];
+		sidecar->mod = mod;
+		strcpy(sidecar->leaf, name);
+		if (snprintf(sidecar->path, sizeof(sidecar->path), "%s/%s", path, name) >= (int)sizeof(sidecar->path) ||
+			posix_stat(sidecar->path, &information) != 0 || !(information.flags & _posix_file_is_regular))
+		{
+			continue;
+		}
+		port_mods.sidecar_count++;
+	}
+	posix_directory_close(directory);
+}
+
+static int sidecar_compare(const void *first, const void *second)
+{
+	const struct port_mod_sidecar *a = first;
+	const struct port_mod_sidecar *b = second;
+	long order_a = port_mods.mods[a->mod].order, order_b = port_mods.mods[b->mod].order;
+
+	if (order_a != order_b)
+		return order_a < order_b ? -1 : 1;
+	return strcmp(a->leaf, b->leaf);
+}
+
 static int mod_for_map(const struct port_mod *mod, const char *map_name)
 {
 	long index;
@@ -947,6 +1024,7 @@ long port_mods_scan(void)
 	for (mod_index = 0; mod_index < port_mods.mod_count; mod_index++)
 		mod_dispose(&port_mods.mods[mod_index]);
 	files_dispose();
+	sidecars_dispose();
 	port_mods.full_reported = 0;
 	port_mods.folder_count = 0;
 	port_mods.played_count = 0;
@@ -966,9 +1044,14 @@ long port_mods_scan(void)
 		port_mods.played_count++;
 		snprintf(path, sizeof(path), "%s/%s/tags", root, mod->folder);
 		files_list(mod_index, path, "", 0);
+		snprintf(path, sizeof(path), "%s/%s/maps", root, mod->folder);
+		sidecars_list(mod_index, path);
 		platform_log("mods: %s (%s%s%s) plays %ld tag files%s", mod->folder, mod->name, mod->version[0] ? " " : "",
 			mod->version, mod->file_count, mod->maps ? " on the maps it names" : "");
 	}
+	/* (in the load order, a mod's by their names) */
+	if (port_mods.sidecar_count > 1)
+		qsort(port_mods.sidecars, (size_t)port_mods.sidecar_count, sizeof(*port_mods.sidecars), sidecar_compare);
 	if (port_mods.mod_count)
 	{
 		char order[1024] = "";
@@ -1008,6 +1091,41 @@ long port_mods_file_find(const char *tag_file, const char *map_name)
 		}
 	}
 	return found;
+}
+
+long port_mods_sidecar_count(const char *map_name)
+{
+	long index, found = 0;
+
+	for (index = 0; map_name && index < port_mods.sidecar_count; index++)
+	{
+		const struct port_mod_sidecar *sidecar = &port_mods.sidecars[index];
+		if (mod_for_map(&port_mods.mods[sidecar->mod], map_name) && map_sidecar_name_is(sidecar->leaf, map_name))
+		{
+			found++;
+		}
+	}
+	return found;
+}
+
+int port_mods_sidecar(const char *map_name, long position, char *path, unsigned long size, const char **mod)
+{
+	long index, found = 0;
+
+	for (index = 0; map_name && index < port_mods.sidecar_count; index++)
+	{
+		const struct port_mod_sidecar *sidecar = &port_mods.sidecars[index];
+
+		if (mod_for_map(&port_mods.mods[sidecar->mod], map_name) &&
+			map_sidecar_name_is(sidecar->leaf, map_name) && found++ == position)
+		{
+			if (snprintf(path, size, "%s", sidecar->path) >= (int)size)
+				return 0;
+			*mod = port_mods.mods[sidecar->mod].folder;
+			return 1;
+		}
+	}
+	return 0;
 }
 
 int port_mods_file_stamp(long file, unsigned long *size, unsigned long stamp[2])

@@ -39,6 +39,7 @@ their material maps and its sounds, each under a mod's file of the same tag.
 #include "cseries.h"
 #include "cache/cache_files.h"
 #include "cache/texture_cache.h"
+#include "scenario/scenario.h"
 #include "main/console.h"
 #include "mods.h"
 #include "mod_materials.h"
@@ -111,6 +112,7 @@ static void mods_update(
 	mods_globals.sound_count = mod_sounds_update(remove_all, at_load);
 	mods_globals.model_count = mod_models_update(remove_all, at_load);
 	mod_materials_update(remove_all, at_load);
+	mod_sidecars_update(remove_all, at_load);
 	/* (the texture cache's size follows the mods' bitmaps: as the map
 	loads, mods_tags_loaded) */
 	if (!at_load)
@@ -342,6 +344,19 @@ void mods_structure_bsp_read(
 	return;
 }
 
+void mods_structure_bsp_fingerprint(
+	long tag_index,
+	struct structure_bsp const *structure_bsp)
+{
+	if (!mods_globals.map_loaded || !structure_bsp)
+	{
+		return;
+	}
+	mod_sidecars_structure_bsp_fingerprint(tag_index, structure_bsp);
+
+	return;
+}
+
 boolean mods_played_on_map(
 	long counts[4])
 {
@@ -432,6 +447,7 @@ static void mods_let_go(
 	mod_sounds_tags_unloaded();
 	mod_bitmaps_tags_unloaded();
 	mod_materials_tags_unloaded();
+	mod_sidecars_tags_unloaded();
 	mod_models_tags_unloaded(give_back);
 	mod_strings_tags_unloaded();
 	mods_globals.map_loaded = FALSE;
@@ -596,7 +612,19 @@ void mods_list(
 				mods_globals.map_name, mods_globals.string_count, mods_globals.bitmap_count, mods_globals.sound_count,
 				mods_globals.model_count, mods_globals.kept_bytes / 1024);
 		}
-		else
+		/* (the bsps a sidecar's sections were taken for, as the map loaded) */
+		for (index = 0; index < MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO; index++)
+		{
+			char const *leaf;
+			char const *mod;
+
+			if (mod_sidecars_structure_bsp_source((short)index, &leaf, &mod))
+			{
+				console_printf(FALSE, "mods: bsp %ld of %s from map sidecar %s of %s", index, mods_globals.map_name,
+					leaf, mod);
+			}
+		}
+		if (!mods_globals.enabled)
 		{
 			console_printf(FALSE, "mods: off on %s until mods_enable true", mods_globals.map_name);
 		}

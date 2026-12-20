@@ -1144,6 +1144,7 @@ boolean custom_edition_structure_bsp_prepare(
 	{
 		/* (made already: its materials told where) */
 		structure_bsp_vertices_compress(structure_bsp, kept->vertices);
+		mods_structure_bsp_fingerprint(tag_index, structure_bsp);
 		return TRUE;
 	}
 	if (tag_index == NONE || globals->kept_count >= MAXIMUM_KEPT_STRUCTURE_BSPS ||
@@ -1159,6 +1160,8 @@ boolean custom_edition_structure_bsp_prepare(
 		return FALSE;
 	}
 	structure_bsp_vertices_compress(structure_bsp, vertices);
+	/* (as custom_edition_structure_bsp_load: mod_sidecars.c) */
+	mods_structure_bsp_fingerprint(tag_index, structure_bsp);
 	if (!kept_structure_bsp_add(tag_index, vertices, vertices_size))
 	{
 		XPhysicalFree(vertices);
@@ -1258,7 +1261,7 @@ boolean custom_edition_structure_bsp_load(
 		custom_edition_structure_bsp_unload();
 		return FALSE;
 	}
-	for (lightmap_index = 0; success && lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
+	for (lightmap_index = 0; lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
 	{
 		struct structure_lightmap *lightmap = TAG_BLOCK_GET_ELEMENT(
 			&structure_bsp->lightmaps,
@@ -1266,7 +1269,7 @@ boolean custom_edition_structure_bsp_load(
 			struct structure_lightmap);
 		long material_index;
 
-		for (material_index = 0; success && material_index < lightmap->materials.count; material_index++)
+		for (material_index = 0; material_index < lightmap->materials.count; material_index++)
 		{
 			struct structure_material *material = TAG_BLOCK_GET_ELEMENT(
 				&lightmap->materials,
@@ -1287,6 +1290,29 @@ boolean custom_edition_structure_bsp_load(
 				structure_material_compress(material, material->vertices.count, material->lightmap_vertices.count,
 					vertices);
 			}
+			vertices_offset += material->compressed_vertex_data.size;
+		}
+	}
+	/* (its structure fingerprint, and its map sidecar, of its vertices as
+	they are made, before a light card's are changed: mod_sidecars.c) */
+	mods_structure_bsp_fingerprint(tag_index, structure_bsp);
+	vertices_offset = 0;
+	for (lightmap_index = 0; success && lightmap_index < structure_bsp->lightmaps.count; lightmap_index++)
+	{
+		struct structure_lightmap *lightmap = TAG_BLOCK_GET_ELEMENT(
+			&structure_bsp->lightmaps,
+			lightmap_index,
+			struct structure_lightmap);
+		long material_index;
+
+		for (material_index = 0; success && material_index < lightmap->materials.count; material_index++)
+		{
+			struct structure_material *material = TAG_BLOCK_GET_ELEMENT(
+				&lightmap->materials,
+				material_index,
+				struct structure_material);
+			byte *vertices = globals->structure_bsp_vertices + vertices_offset;
+
 			/* (a light card's texture coordinates kept off the next picture of
 			its atlas: structure_card_edges.c; the same again for kept ones) */
 			structure_card_edges_material(structure_bsp, material);

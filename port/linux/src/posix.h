@@ -29,6 +29,8 @@ enum
 {
 	_posix_file_is_directory = 1 << 0,
 	_posix_file_is_read_only = 1 << 1,
+	/* a file of bytes: not a folder, a pipe or a device */
+	_posix_file_is_regular = 1 << 2,
 };
 
 struct posix_file_information
