@@ -3646,6 +3646,12 @@ static const struct config_setting config_settings[] =
 	{ "debug.null_renderer", _config_boolean, "false", "HALO_NULL_RENDERER", _environment_set_is_true, _platform_all,
 		"Run without a window, drawing nothing: a frame a step of the game's\n"
 		"clock (game.sim_rate), not as many as it can." },
+	{ "debug.structure_geometry_provider", _config_string, "\"none\"", "HALO_STRUCTURE_GEOMETRY_PROVIDER",
+		_environment_value, _platform_all,
+		"Where the structure's render geometry comes from, read as a map loads:\n"
+		"\"none\" the map; \"identity\" the map's, drawn the provider's way (the same\n"
+		"frames: its check); \"sidecar\" each BSP's whole from the map sidecar of\n"
+		"the mods played bound to it (docs/mods.md), the map's where it cannot be." },
 	{ "debug.no_clipboard", _config_boolean, "false", "HALO_NO_CLIPBOARD", _environment_set_is_true, _platform_all,
 		"Leave the clipboard alone (tests and tools): no invite link is put on\n"
 		"it, and none found there is joined, as with debug.null_renderer,\n"

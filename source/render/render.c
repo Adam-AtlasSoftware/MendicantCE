@@ -101,6 +101,7 @@ symbols in this file:
 #include "projectile_muzzle.h" /* port: port/linux/game/projectile_muzzle.c */
 #include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
+#include "structure_geometry.h" /* port: port/linux/game/structure_geometry.c */
 #include "photo_mode.h" /* port: photo mode */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 
@@ -545,6 +546,15 @@ static void render_window(
 #endif
 		TRUE, rasterizer_camera, &parameters.frustum);
 	profile_scope(render_window_rasterizer_window_begin_section, rasterizer_window_begin(&parameters);)
+	/* port: the structure geometry provider's view, its far levels chosen
+	from its own camera: the screen's, a mirror's, a feed's or another's
+	(port/linux/game/structure_geometry.c) */
+	structure_geometry_view_begin(render.window_index, render_link_pass ? 2 : rasterizer_camera->mirrored ? 1 :
+		rasterizer_target != _render_target_primary
+#ifdef HALO_VR
+		|| render_vr_scope_pass
+#endif
+		? 3 : 0, rasterizer_camera);
 	/* port: debug.render_marks: the window's camera, its viewport the
 	rasterizer's (port/linux/game/render_marks.c) */
 	render_marks_view(render.window_index, rasterizer_camera);
@@ -1337,6 +1347,9 @@ void render_frame(
 	/* port: the ray-traced lighting decided once for the frame's drawing
 	(port/linux/game/lt_lights.c) */
 	lt_lights_pass_frame(TRUE);
+	/* port: the structure geometry provider's frame: a decode ready taken,
+	the ray-traced lighting's state followed (port/linux/game/structure_geometry.c) */
+	structure_geometry_frame_begin();
 	/* port: photo mode (emits xgpu_backend_photo_mode once per frame) */
 	photo_mode_emit_stream();
 	rasterizer_windows_begin();

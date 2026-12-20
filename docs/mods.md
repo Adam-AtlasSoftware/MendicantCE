@@ -464,6 +464,30 @@ its last byte is refused. Every count, offset and size is checked against
 the file before it is used. `port/linux/src/map_sidecar.c` reads them, and
 `tools/test_map_sidecar.py` has a writer of the format.
 
+A BSP's `GEOM` and `LMUV` sections are its render geometry and its lightmap
+coordinates, drawn in the stock geometry's place on screen with
+`debug.structure_geometry_provider` `"sidecar"` (off by default; not while the
+ray-traced lighting draws, whose traced scene reads the map's). A BSP drawn
+from its sidecar is drawn from it whole: each material from the sidecar's
+parts of it, and the surfaces no part has (and a material the sidecar has
+none of) as the map has them. A part with a far level (fewer triangles,
+sealed against its neighbours either way) draws a surface at it once the
+camera is past the part's distance from the surface, scaled by the view's
+zoom (each view its own: the screen's, a mirror's, a Spartan link feed's). A
+BSP whose sections are not their directory's, do not decode, or have no room
+within the budget is drawn as the map has it, all of it, and the log says why
+in one line. Every pass of the structure is drawn from it: its lightmaps and
+materials, the transparent ones, the shadows cast onto it, the lights' passes
+and the fog planes. The map's first BSP is decoded as the map loads; the BSPs
+it can switch to are decoded ahead on a thread of their own, so a load zone
+only makes the renderer's buffers; one not ready is drawn as the map has it
+until it is. A Custom Edition map's BSPs, and a BSP past the BSP cache's room,
+are not decoded ahead: each is drawn as the map has it for a moment after its
+load zone, until its decode is ready. Collision, visibility, what casts
+shadows, the world's ambient occlusion field and everything else the game
+reads of a BSP stay the map's. `port/linux/src/structure_geometry_decode.h` has the two
+sections' layouts, and `tools/test_structure_geometry.py` a writer of them.
+
 ## Making a mod
 
 1. Get the tags you want to change as tag files. `invader-extract` extracts

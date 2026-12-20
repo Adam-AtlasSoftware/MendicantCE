@@ -102,6 +102,7 @@ symbols in this file:
 #include "structures/structure_visibility.h"
 #include "tag_files/tag_groups.h"
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
+#include "structure_geometry.h" /* port: port/linux/game/structure_geometry.c */
 int world_rt_pane_traced(short pane); /* port: port/linux/game/world_rt.c */
 
 /* ---------- constants */
@@ -521,6 +522,10 @@ static void structure_render_pass(
 	long pending_first_triangle_index = 0;
 	long pending_triangle_count = 0;
 	struct vertex_buffer const *pending_vertex_buffer = NULL;
+
+	/* port: the surface each of the pass's triangles is, for the structure
+	geometry provider, kept for the frame (port/linux/game/structure_geometry.c) */
+	structure_geometry_pass_surfaces(dynamic_triangles_index, surface_indices, surface_count);
 
 	for (lightmap_index = 0;
 		lightmap_index < structure_bsp->lightmaps.count;

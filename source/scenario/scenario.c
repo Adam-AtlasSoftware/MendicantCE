@@ -202,6 +202,7 @@ symbols in this file:
 #include "load_zone.h" /* port: port/linux/game/load_zone.c */
 #include "world_ao.h" /* port: port/linux/game/world_ao.c */
 #include "mods.h" /* port: port/linux/game/mods.c */
+#include "structure_geometry.h" /* port: port/linux/game/structure_geometry.c */
 
 /* ---------- constants */
 
@@ -376,6 +377,9 @@ void scenario_unload(
 
 	/* port: release pointers into the bsp before its tags go away */
 	structure_culling_dispose();
+	/* port: and the structure geometry provider's decodes, buffers and
+	pointers into it (port/linux/game/structure_geometry.c) */
+	structure_geometry_map_unloaded();
 	/* port: and display.ambient_occlusion "world"'s scene, proxies and
 	field (port/linux/game/world_ao.c) */
 	world_ao_map_unloaded();
@@ -1207,6 +1211,9 @@ boolean scenario_switch_structure_bsp(
 			lightmaps' layout, if not as it was read ahead
 			(port/linux/game/mod_bitmaps.c) */
 			mods_structure_bsp_read(structure_bsp_index, global_structure_bsp);
+			/* port: its render geometry from the structure geometry provider, if
+			one is on (port/linux/game/structure_geometry.c) */
+			structure_geometry_structure_bsp_loaded(structure_bsp_index, global_structure_bsp, !had_old_structure_bsp);
 			/* port: cache buckets while the newly current bsp's tags are loaded */
 			structure_culling_structure_bsp_loaded();
 			halo_load_trace("bsp.culling.end", NULL); /* port: loading measurement */

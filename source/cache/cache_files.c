@@ -145,6 +145,7 @@ symbols in this file:
 #include "structure_culling.h" /* port: port/linux/game/structure_culling.c */
 #include "mcc_share.h" /* port: port/linux/game/mcc_share.c */
 #include "mods.h" /* port: port/linux/game/mods.c */
+#include "structure_geometry.h" /* port: port/linux/game/structure_geometry.c */
 #include "structure_card_edges.h" /* port: port/linux/game/structure_card_edges.c */
 
 /* port: the cache file's vertex buffers' tables, by the tag whose they
@@ -1853,6 +1854,9 @@ void scenario_structure_bsp_unload(
 	struct cache_file_tag_instance *tag_instance;
 
 	halo_loading_retire(); /* port: finish borrowed BSP buffers before deregistering or reusing them */
+	/* port: the structure geometry provider's buffers of it let go of
+	(port/linux/game/structure_geometry.c) */
+	structure_geometry_structure_bsp_unloaded();
 	/* port: an MCC map's bsp (mcc_cache.c) */
 	if (mcc_cache_tags_loaded())
 	{

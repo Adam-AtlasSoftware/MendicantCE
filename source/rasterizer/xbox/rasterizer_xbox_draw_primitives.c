@@ -242,6 +242,7 @@ symbols in this file:
  */
 #include <xtl.h>
 #include "rasterizer_xbox.h"
+#include "structure_geometry.h" /* port: port/linux/game/structure_geometry.c */
 
 /* ---------- constants */
 
@@ -565,6 +566,10 @@ void rasterizer_dynamic_geometry_begin(
 		dynamic_vertices.buffer_count = 0;
 		dynamic_triangles.buffer_count = 0;
 	}
+	/* port: the dynamic triangles' indices start again: the structure geometry
+	provider's passes of the window before are none of this one's
+	(port/linux/game/structure_geometry.c) */
+	structure_geometry_window_begin();
 
 	return;
 }
@@ -1313,6 +1318,13 @@ void rasterizer_draw_dynamic_triangles_static_vertices(
 		global_d3d_device);
 	/* port: a part of a model of many nodes, its own nodes' matrices (rasterizer_xbox.c) */
 	rasterizer_model_part_skinning(vertex_buffer);
+	/* port: a structure material's surfaces drawn from the structure
+	geometry provider's own triangles and vertices, if it has them
+	(port/linux/game/structure_geometry.c) */
+	if (structure_geometry_draw(dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer, NULL))
+	{
+		return;
+	}
 
 	while (triangle_count>0)
 	{
@@ -1451,6 +1463,12 @@ void rasterizer_draw_dynamic_triangles_static_vertices2(
 		global_d3d_device);
 	/* port: a part of a model of many nodes, its own nodes' matrices (rasterizer_xbox.c) */
 	rasterizer_model_part_skinning(vertex_buffer0);
+	/* port: (as rasterizer_draw_dynamic_triangles_static_vertices) */
+	if (structure_geometry_draw(dynamic_triangle_buffer_index, first_triangle_index, triangle_count, vertex_buffer0,
+		vertex_buffer1))
+	{
+		return;
+	}
 
 	while (triangle_count>0)
 	{
