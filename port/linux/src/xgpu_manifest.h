@@ -206,6 +206,9 @@ struct xgpu_draw_facts
 	(PSTextureModes' PROJECT2D of a 2D texture: the lightmap pass's
 	lightmap), filtered linearly where the front end knows its filter */
 	int smooth_lightmaps, lightmap_stage;
+	/* the draw's texture 2 a mod's RGBM lightmap page, a 2D lookup (xgpu.h's
+	XGPU_TEXTURE_MODES_LIGHTMAP_RGBM(2), in its pixel key) */
+	int lightmap_rgbm;
 	/* the ray-traced lighting's light grid lights it (xgpu_draw_lt_grid,
 	with the pass on: 1, or XGPU_LT_GRID_LIT) */
 	int lt_grid;

@@ -509,7 +509,11 @@ void const *world_rt_source_texture_now(struct world_rt_source_map const *map);
 /* ... a cube map's (a light's gel), the same */
 void const *world_rt_source_cube_texture(struct world_rt_source_map const *map);
 /* a lightmap page's size from its bitmap tag (width | height << 16; 0 none),
-its texels never read: the live bake's store density (#1699) */
+its texels never read: the live bake's store density (#1699); and
+WORLD_RT_LIGHTMAP_RGBM where it is a mod's RGBM page (mod_bitmaps.c's
+mod_bitmaps_lightmap_encoding: the still lane's anchor reads its light past
+white, lt2_still.glsl) */
+#define WORLD_RT_LIGHTMAP_RGBM 0x80000000UL
 unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *map);
 /* whether an object can never move, from its tags and the scenario (#1699,
 ~/dev/rt2-engine-static-design.md section 1): scenery, sound scenery or a
@@ -557,6 +561,9 @@ unsigned long world_rt_source_image(unsigned int image);
 /* the textures the texture cache has let go of so far (a count that only
 grows): a map's texture found loaded holds its header until it changes */
 unsigned long world_rt_source_texture_evictions(void);
+/* whether a mod's RGBM lightmap has been taken since the game began (until
+then no lightmap page's encoding can change: nothing to look for) */
+int world_rt_source_lightmap_rgbm_taken(void);
 /* a map's 2D texture's texels (ARGB words) at its first level no larger
 than largest each way, and that level's size: the caller lets them go by
 world_rt_source_texels_free (their heap is the renderer's, not the game's

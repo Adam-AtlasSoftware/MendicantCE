@@ -515,6 +515,11 @@ extern boolean structure_render_material_pass;
 void halo_world_rt_material_draw(void const *shader, short permutation, int as_model, float const *view_axis,
 	int twin);
 void halo_world_rt_pass(int pass); /* port: port/linux/src/d3d8_device.c */
+/* port: a lightmap page set to a texture, and how its texels hold its light
+(port/linux/game/mod_bitmaps.c: a mod's RGBM page, docs/mods.md), told to
+the renderer (port/linux/src/d3d8_device.c) */
+long mod_bitmaps_lightmap_encoding(struct bitmap_data const *bitmap);
+void halo_lightmap_page(int stage, long encoding);
 
 /* port: the material pass (~/dev/rt2-material-pass.md, M3): each of the
 structure's passes names itself to the backend (xgpu_stream.h's
@@ -1165,6 +1170,7 @@ void _rasterizer_environment_lightmap_begin(
 		if (lightmap_bitmap)
 		{
 			rasterizer_set_texture_bitmap_data(2, lightmap_bitmap);
+			halo_lightmap_page(2, mod_bitmaps_lightmap_encoding(lightmap_bitmap)); /* port: (its texels' encoding) */
 			D3DDevice_SetTextureState_Deferred(2, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
 			D3DDevice_SetTextureState_Deferred(2, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
 			D3DDevice_SetTextureState_Deferred(2, D3DTSS_MAGFILTER, (rasterizer_debug_options.lightmap_filtering_enabled != FALSE) + 1);
@@ -2384,6 +2390,7 @@ void _rasterizer_environment_specular_lightmap_begin(
 		if (lightmap_bitmap)
 		{
 			rasterizer_set_texture_bitmap_data(1, lightmap_bitmap);
+			halo_lightmap_page(1, mod_bitmaps_lightmap_encoding(lightmap_bitmap)); /* port: (its texels' encoding) */
 			D3DDevice_SetTextureState_Deferred(1, _d3d_texture_state_address_u, _d3d_texture_address_clamp);
 			D3DDevice_SetTextureState_Deferred(1, _d3d_texture_state_address_v, _d3d_texture_address_clamp);
 			D3DDevice_SetTextureState_Deferred(1, _d3d_texture_state_mag_filter, (rasterizer_debug_options.lightmap_filtering_enabled != FALSE) + 1);
@@ -2608,6 +2615,7 @@ void _rasterizer_environment_reflection_lightmap_mask_begin(
 		if (lightmap_bitmap)
 		{
 			rasterizer_set_texture_bitmap_data(0, lightmap_bitmap);
+			halo_lightmap_page(0, mod_bitmaps_lightmap_encoding(lightmap_bitmap)); /* port: (its texels' encoding) */
 			D3DDevice_SetTextureState_Deferred(0, _d3d_texture_state_address_u, _d3d_texture_address_clamp);
 			D3DDevice_SetTextureState_Deferred(0, _d3d_texture_state_address_v, _d3d_texture_address_clamp);
 			D3DDevice_SetTextureState_Deferred(0, _d3d_texture_state_mag_filter, (rasterizer_debug_options.lightmap_filtering_enabled != FALSE) + 1);

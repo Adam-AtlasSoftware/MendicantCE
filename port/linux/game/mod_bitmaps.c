@@ -32,6 +32,11 @@ or left out, once, by one of two checks (mod_lightmaps.c):
   the fingerprint it holds must be the BSP's layout's;
 - with none, it must have the map's pages, each the map's at one scale, and
   each page's picture the map's (its luminance correlated with the map's).
+A layout file can say the pages hold light past white ("encoding rgbm":
+mod_lightmaps.c): then every page must be A8R8G8B8 and the renderer able to
+read them (halo_lightmap_rgbm_drawn), else it is left out, and the
+structure's lightmap pass reads each page so (mod_bitmaps_lightmap_encoding,
+rasterizer_xbox_environment.c).
 The game's log has a line for each, saying which check took it or left it
 out, and why, with the BSP's fingerprint.
 
@@ -124,6 +129,12 @@ beside it: tags\<its name>.lightmap_layout (mod_lightmaps.c) */
 /* (the most a layout file is read of: a fingerprint, and a line or two of
 what it is) */
 #define MAXIMUM_LAYOUT_FILE_SIZE 4096
+/* (bitmaps.c's A8R8G8B8: an RGBM page's) */
+#define LIGHTMAP_RGBM_FORMAT 11
+
+/* port: port/linux/src/d3d8_device.c (the renderer reads an RGBM lightmap's
+pages: xgpu_backend_capabilities' lightmap_rgbm) */
+int halo_lightmap_rgbm_drawn(void);
 /* (bitmap_group.c's bitmap_group) */
 #define BITMAP_TAG_VERSION 7
 
@@ -236,6 +247,9 @@ struct mod_bitmap
 	boolean lightmap;
 	boolean waiting;
 	boolean seen;
+	/* ...and how its pages hold their light, as its layout file says
+	(_mod_lightmap_encoding_*), once taken */
+	long encoding;
 	long layout_file;
 	unsigned long layout_size;
 	unsigned long layout_stamp[2];
@@ -285,6 +299,10 @@ static struct
 		unsigned long long fingerprint;
 	} bsps[MAXIMUM_STRUCTURE_BSPS_PER_SCENARIO];
 } mod_bitmaps_globals;
+
+/* whether a lightmap with an encoding but plain has been taken (kept once
+let go of: world_rt.c looks for a page's encoding's change only after) */
+static boolean lightmap_encoded_taken;
 
 /* ---------- private code */
 
@@ -1396,10 +1414,12 @@ static char const *lightmap_pictures_differ(
 }
 
 /* the fingerprint the mod's lightmap `made`'s layout file holds, into
-`text`: FALSE with *reason if it holds none or cannot be read */
+`text`, and its encoding: FALSE with *reason if it holds none, says what is
+not known, or cannot be read */
 static boolean layout_file_read(
 	struct mod_bitmap const *made,
 	char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE],
+	long *encoding,
 	char const **reason)
 {
 	char bytes[MAXIMUM_LAYOUT_FILE_SIZE];
@@ -1412,8 +1432,8 @@ static boolean layout_file_read(
 			*reason = "its layout file is longer than a fingerprint";
 		return FALSE;
 	}
-	*reason = "its layout file holds no lightmap fingerprint (lm1- and 16 hexadecimal digits)";
-	if (!mod_lightmap_sidecar_parse(bytes, made->layout_size, text))
+	*reason = "its layout file holds no lightmap fingerprint (lm1- and 16 hexadecimal digits), or an encoding not known";
+	if (!mod_lightmap_sidecar_parse(bytes, made->layout_size, text, encoding))
 	{
 		return FALSE;
 	}
@@ -1438,6 +1458,7 @@ static boolean lightmap_decide(
 	char detail[200] = "";
 	char const *check = made->layout_file != NONE ? "fingerprint" : "size and picture";
 	char const *reason = NULL;
+	long encoding = _mod_lightmap_encoding_plain;
 	long page = NONE;
 
 	mod_lightmap_fingerprint_text(fingerprint, map_text);
@@ -1453,10 +1474,33 @@ static boolean lightmap_decide(
 	}
 	else if (made->layout_file != NONE)
 	{
-		if (layout_file_read(made, mod_text, &reason) && strcmp(mod_text, map_text))
+		if (layout_file_read(made, mod_text, &encoding, &reason) && strcmp(mod_text, map_text))
 		{
 			snprintf(detail, sizeof(detail), "it is made for the layout %s, not this BSP's", mod_text);
 			reason = detail;
+		}
+		/* (light past white: each page A8R8G8B8, its alpha the light's
+		scale, and a renderer that reads it so; else the map's lightmap,
+		not the pages misread) */
+		else if (!reason && encoding == _mod_lightmap_encoding_rgbm)
+		{
+			for (page = 0; page < made->group.bitmaps.count && made->bitmaps[page].format == LIGHTMAP_RGBM_FORMAT; page++)
+				;
+			if (page < made->group.bitmaps.count)
+			{
+				snprintf(detail, sizeof(detail), "its encoding rgbm needs A8R8G8B8 pages, and its page %ld is of format %d",
+					page, made->bitmaps[page].format);
+				reason = detail;
+			}
+			else if (!halo_lightmap_rgbm_drawn())
+			{
+				reason = "its encoding rgbm is not read by this renderer";
+			}
+			else
+			{
+				snprintf(detail, sizeof(detail), " (encoding rgbm: light past white)");
+			}
+			page = NONE;
 		}
 	}
 	else if (!(reason = lightmap_layout_differs(map_group, made, (unsigned long)made->group.bitmaps.count)))
@@ -1493,6 +1537,9 @@ static boolean lightmap_decide(
 		}
 	}
 	made->waiting = FALSE;
+	made->encoding = encoding;
+	if (encoding != _mod_lightmap_encoding_plain)
+		lightmap_encoded_taken = TRUE;
 	bitmap_plug(made->tag_index, override, made);
 
 	return TRUE;
@@ -1915,6 +1962,21 @@ boolean mod_bitmaps_drawn(
 	struct bitmap_data const *bitmap)
 {
 	return bitmap_of(bitmap) != NULL;
+}
+
+boolean mod_bitmaps_lightmap_rgbm_taken(void)
+{
+	return lightmap_encoded_taken;
+}
+
+long mod_bitmaps_lightmap_encoding(
+	struct bitmap_data const *bitmap)
+{
+	struct mod_bitmap const *made = bitmap ? bitmap_of(bitmap) : NULL;
+
+	/* (a bitmap drawn is plugged: a lightmap once taken, its encoding then
+	kept; any other's plain) */
+	return made ? made->encoding : _mod_lightmap_encoding_plain;
 }
 
 boolean mod_bitmaps_read(

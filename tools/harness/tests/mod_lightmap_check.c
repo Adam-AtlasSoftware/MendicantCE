@@ -102,6 +102,9 @@ static int port_mods_file_read(long file, unsigned long offset, void *buffer, un
 	return 1;
 }
 static char const *port_mods_file_mod(long file) { (void)file; return "test_mod"; }
+/* (the renderer reads RGBM lightmap pages: d3d8_device.c's, as the backend says) */
+static int rgbm_drawn = 1;
+static int halo_lightmap_rgbm_drawn(void) { return rgbm_drawn; }
 
 #include "under_test.inc"
 
@@ -376,6 +379,9 @@ static struct structure_bsp *bsp_make(long index, long lightmap_tag, long pages,
 
 enum pictures { _pictures_map, _pictures_double, _pictures_dxt1, _pictures_other_layout, _pictures_pc_sizes };
 
+/* what the layout files made say after their fingerprint (an encoding) */
+static char const *layout_more = "";
+
 /* a mod's lightmap for tag `tag_index`, its pictures as `pictures` says (of the map's `layout`), its layout file
 `fingerprint` (NULL: none), waiting in the mods' bitmaps */
 static struct mod_bitmap *mod_lightmap_make(long tag_index, long file, unsigned long layout, enum pictures pictures,
@@ -424,7 +430,7 @@ static struct mod_bitmap *mod_lightmap_make(long tag_index, long file, unsigned 
 
 		mod_files[layout_file] = malloc(256);
 		mod_file_sizes[layout_file] = (unsigned long)snprintf((char *)mod_files[layout_file], 256,
-			"# the lightmap layout of a test map's BSP\n%s\n", fingerprint);
+			"# the lightmap layout of a test map's BSP\n%s\n%s", fingerprint, layout_more);
 		made->layout_file = layout_file;
 		made->layout_size = mod_file_sizes[layout_file];
 	}
@@ -547,6 +553,131 @@ int main(int argc, char **argv)
 		map_bitmaps[0][4].cache_block_index = 3;
 		mod_bitmaps_structure_bsp_read(0, bsp);
 		CHECK(flushes == 1, "the texture cache let go: %ld", flushes);
+	}
+	CASE("layout-encoding") {
+		/* a layout file's encoding after its fingerprint: plain where it says none */
+		static char const *const taken[][2] = {
+			{ "lm1-0123456789abcdef\n", "0" },
+			{ "# a comment\nlm1-0123456789ABCDEF  \r\n\n", "0" },
+			{ "lm1-0123456789abcdef\nencoding plain\n", "0" },
+			{ "lm1-0123456789abcdef\nencoding rgbm\n", "1" },
+			{ "lm1-0123456789abcdef\r\n\tencoding \t rgbm \r\n\n", "1" },
+			{ "lm1-0123456789abcdef encoding rgbm", "1" },
+			{ "lm1-0123456789abcdef\nEncoding RGBM\n", "1" }, /* (its letters in either case, as the digits') */
+		};
+		static char const *const refused[] = {
+			"lm1-0123456789abcdef\nencoding hdr10\n", /* (an encoding not known) */
+			"lm1-0123456789abcdef\nencoding rgbme\n",
+			"lm1-0123456789abcdef\nencoding rgb\n",
+			"lm1-0123456789abcdef\nencoding\n", /* (none named) */
+			"lm1-0123456789abcdef\nencoding\nrgbm\n", /* (named on the next line) */
+			"lm1-0123456789abcdef\nencoding \nrgbm\n",
+			"lm1-0123456789abcdef\nencodingrgbm\n",
+			"lm1-0123456789abcdef\nencoding rgbm\nencoding rgbm\n", /* (said twice) */
+			"lm1-0123456789abcdef\nencoding rgbm plain\n",
+			"lm1-0123456789abcdef\ncolour rgbm\n", /* (another word) */
+			"lm1-0123456789abcdefencoding rgbm\n", /* (no space after the fingerprint) */
+			"lm1-0123456789abcdef0\n",
+		};
+		char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE];
+		size_t index;
+
+		for (index = 0; index < sizeof(taken) / sizeof(taken[0]); index++)
+		{
+			long encoding = -1;
+
+			CHECK(mod_lightmap_sidecar_parse(taken[index][0], (unsigned long)strlen(taken[index][0]), text, &encoding) &&
+				!strcmp(text, "lm1-0123456789abcdef") && encoding == atol(taken[index][1]),
+				"taken: '%s' (encoding %ld)", taken[index][0], encoding);
+		}
+		for (index = 0; index < sizeof(refused) / sizeof(refused[0]); index++)
+		{
+			long encoding = -1;
+
+			CHECK(!mod_lightmap_sidecar_parse(refused[index], (unsigned long)strlen(refused[index]), text, &encoding),
+				"refused: '%s'", refused[index]);
+		}
+	}
+	CASE("rgbm-taken") {
+		/* an RGBM lightmap of A8R8G8B8 pages, by its fingerprint: taken, its pages read so once taken, not before */
+		struct structure_bsp *bsp;
+		struct mod_bitmap *made;
+		long page;
+
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		layout_more = "encoding rgbm\n";
+		made = mod_lightmap_make(0, 0, 1, _pictures_double, fingerprint_of(bsp));
+		layout_more = "";
+		CHECK(mod_bitmaps_lightmap_encoding(&made->bitmaps[0]) == _mod_lightmap_encoding_plain, "waiting: plain");
+		CHECK(!mod_bitmaps_lightmap_rgbm_taken(), "none taken yet");
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		CHECK(mod_bitmaps_lightmap_rgbm_taken(), "the RGBM lightmap taken, not told");
+		CHECK(drawn(0, made) && strstr(log_line, "accepted by the fingerprint check (encoding rgbm"), "%s", log_line);
+		for (page = 0; page < PAGES; page++)
+			CHECK(mod_bitmaps_lightmap_encoding(&made->bitmaps[page]) == _mod_lightmap_encoding_rgbm, "page %ld", page);
+		CHECK(mod_bitmaps_lightmap_encoding(&map_bitmaps[1][0]) == _mod_lightmap_encoding_plain, "the map's own: plain");
+		/* (the same pages without the line: plain) */
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		made = mod_lightmap_make(0, 0, 1, _pictures_double, fingerprint_of(bsp));
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		CHECK(drawn(0, made) && !strstr(log_line, "rgbm") &&
+			mod_bitmaps_lightmap_encoding(&made->bitmaps[0]) == _mod_lightmap_encoding_plain, "%s", log_line);
+	}
+	CASE("rgbm-format") {
+		/* RGBM said of pages not A8R8G8B8 (R5G6B5, DXT1): left out, naming the page, the map's drawn */
+		struct structure_bsp *bsp;
+		struct mod_bitmap *made;
+
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		layout_more = "encoding rgbm\n";
+		made = mod_lightmap_make(0, 0, 1, _pictures_map, fingerprint_of(bsp));
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		CHECK(!drawn(0, made) && strstr(log_line, "needs A8R8G8B8 pages, and its page 0 is of format 6"), "%s", log_line);
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		made = mod_lightmap_make(0, 0, 1, _pictures_double, fingerprint_of(bsp));
+		made->bitmaps[PAGES - 1].format = 10; /* (one page X8R8G8B8: no alpha) */
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		layout_more = "";
+		CHECK(!drawn(0, made) && strstr(log_line, "its page 14 is of format 10"), "%s", log_line);
+		/* (a plain one taken, as the map's: none of an encoding) */
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		made = mod_lightmap_make(0, 0, 1, _pictures_double, fingerprint_of(bsp));
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		CHECK(drawn(0, made), "%s", log_line);
+		CHECK(!mod_bitmaps_lightmap_rgbm_taken(), "a lightmap left out, or a plain one, told as taken");
+	}
+	CASE("rgbm-renderer") {
+		/* RGBM where the renderer does not read it: left out, saying so */
+		struct structure_bsp *bsp;
+		struct mod_bitmap *made;
+
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		layout_more = "encoding rgbm\n";
+		rgbm_drawn = 0;
+		made = mod_lightmap_make(0, 0, 1, _pictures_double, fingerprint_of(bsp));
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		rgbm_drawn = 1;
+		layout_more = "";
+		CHECK(!drawn(0, made) && strstr(log_line, "not read by this renderer"), "%s", log_line);
+	}
+	CASE("encoding-unknown") {
+		/* a layout file of an encoding not known: left out, not taken by the pictures */
+		struct structure_bsp *bsp;
+		struct mod_bitmap *made;
+
+		map_make();
+		bsp = bsp_make(0, 0, PAGES, 1);
+		layout_more = "encoding rgbe\n";
+		made = mod_lightmap_make(0, 0, 1, _pictures_map, fingerprint_of(bsp));
+		mod_bitmaps_structure_bsp_read(0, bsp);
+		layout_more = "";
+		CHECK(!drawn(0, made) && strstr(log_line, "or an encoding not known"), "%s", log_line);
 	}
 	return 0;
 }

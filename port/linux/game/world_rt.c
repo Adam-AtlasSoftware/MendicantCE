@@ -223,9 +223,10 @@ struct world_rt_slot
 	/* a material's alpha map (its texture read now at a map's load, for
 	its micromaps: world_rt_preload) */
 	int alpha;
-	/* a material's lightmap page, and whether its size went to the renderer
-	(world_rt_lightmap_sizes) */
+	/* a material's lightmap page, and whether its size went to the renderer,
+	and what was sent (world_rt_lightmap_sizes) */
 	int lightmap, size_sent;
+	unsigned long size;
 	/* a glow or self-illuminated/model eval map: loaded blocking once at
 	load time so off-camera emitters never starve glow measurements */
 	unsigned char eager:1, tried:1;
@@ -496,6 +497,9 @@ this map, world_rt_material_of) */
 	unsigned long sent_colour_count;
 	int colours_sent;
 	unsigned long texture_evictions;
+	/* (and when the lightmap pages' sizes were last sent:
+	world_rt_lightmap_sizes) */
+	unsigned long lightmap_evictions;
 	unsigned int sent_water_wake_count;
 	int sent_weather;
 	unsigned int sent_blast_count;
@@ -1028,24 +1032,40 @@ static void world_rt_alpha_textures_flush(void)
 pages' sizes the renderer has not had (#1699; xgpu_stream.h's WORLD_AO_MESH
 _TEXTURE_FACTS): each material's lightmap slot's, from its bitmap tag, once a
 map; their texels are never loaded with the pass on, so their headers never
-come (the live bake sizes its store by Bungie's lightmap density) */
+come (the live bake sizes its store by Bungie's lightmap density). Sent
+again only where a page's encoding changed (WORLD_RT_LIGHTMAP_RGBM: a mod's
+lightmap taken or let go of while the map plays, which lets the texture
+cache's textures go, mod_bitmaps.c), looked for after the cache let one go,
+and only once a mod's RGBM lightmap has been taken */
 static void world_rt_lightmap_sizes(void)
 {
 	unsigned int pairs[WORLD_RT_TEXTURES][2];
-	unsigned long count = 0;
+	unsigned long count = 0, evictions;
+	int evicted;
 	long index;
 
 	if (!lt_lights_pass_on())
 		return;
+	evictions = world_rt_source_texture_evictions();
+	/* (stock: no RGBM lightmap taken, nothing to look for) */
+	evicted = world_rt_source_lightmap_rgbm_taken() && evictions != world_rt.lightmap_evictions;
+	world_rt.lightmap_evictions = evictions;
 	for (index = 1; world_rt.slots && index < world_rt.slot_count; index++)
 	{
 		struct world_rt_slot *slot = &world_rt.slots[index];
 		unsigned long size;
 
-		if (!slot->lightmap || slot->size_sent || slot->cube || slot->image)
+		if (!slot->lightmap || slot->cube || slot->image || (slot->size_sent && (!evicted || !slot->size)))
+			continue;
+		size = world_rt_source_lightmap_size(&slot->map);
+		/* (sent again where the encoding alone changed: a page whose size
+		changed too is not, it is not the page sent, and lt2's anchor takes
+		a page only where its texture's size is the size sent, so it leaves
+		the page out: lt2_still_lightmap_page) */
+		if (slot->size_sent && (size ^ slot->size) != WORLD_RT_LIGHTMAP_RGBM)
 			continue;
 		slot->size_sent = 1;
-		size = world_rt_source_lightmap_size(&slot->map);
+		slot->size = size;
 		if (!size)
 			continue;
 		pairs[count][0] = (unsigned int)index;

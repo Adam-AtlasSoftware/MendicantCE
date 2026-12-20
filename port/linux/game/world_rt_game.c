@@ -57,6 +57,7 @@ render-only.
 #include "structure_bsp_cache.h"
 #include "custom_edition_cache.h"
 #include "mcc_cache.h"
+#include "mods.h"
 #include "model_detail.h"
 #include "render/render.h"
 #include "render/render_sprite.h"
@@ -2192,6 +2193,11 @@ unsigned long world_rt_source_texture_evictions(void)
 	return texture_cache_port_evictions;
 }
 
+int world_rt_source_lightmap_rgbm_taken(void)
+{
+	return mod_bitmaps_lightmap_rgbm_taken();
+}
+
 void const *world_rt_source_texture(struct world_rt_source_map const *map)
 {
 	struct bitmap_data *bitmap;
@@ -2216,7 +2222,8 @@ unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *ma
 	bitmap = bitmap_group_try_and_get_bitmap(map->bitmap, map->index);
 	if (!bitmap || bitmap->width <= 0 || bitmap->height <= 0)
 		return 0;
-	return (unsigned long)(unsigned short)bitmap->width | (unsigned long)(unsigned short)bitmap->height << 16;
+	return (unsigned long)(unsigned short)bitmap->width | (unsigned long)(unsigned short)bitmap->height << 16 |
+		(mod_bitmaps_lightmap_encoding(bitmap) == _mod_lightmap_encoding_rgbm ? WORLD_RT_LIGHTMAP_RGBM : 0UL);
 }
 
 /* (world_rt_source_still) whether a name (length of it) is among the

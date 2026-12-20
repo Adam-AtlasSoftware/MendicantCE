@@ -204,6 +204,8 @@ KEPT_ELSEWHERE = {
     'halo_model_material_maps': "a model's material maps' images and the texture 0 they were told with: the "
                                 "backend's images (stand-ins as a record plays); the key's bits they give are "
                                 "struct draw_inputs' material_modes, taken as each draw is made",
+    'halo_lightmap_page': "the textures a mod's RGBM lightmap pages were told in: the key's bits they give are "
+                          "struct draw_inputs' material_modes, taken as each draw is made",
     'd3d8_draw_state_kept': "debug.retained_shadows' hint that a draw's state is the one before's: no draw is "
                             "kept so while a preparation runs or a journal records",
     'halo_dynamic_lights_shadowed': "display.shadows \"ray_traced\"'s shadowed lights: texels of the lights' cells "

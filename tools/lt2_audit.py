@@ -314,7 +314,8 @@ def measure_bsp(level, host, bsp, base, log):
     paged = held & (a["page"] > LIT)
     ratio = np.full(n, np.nan)
     ratio[paged] = np.log2(np.maximum(a["page"][paged], 1e-9) / np.maximum(a["low"][paged], 1e-9))
-    # (and not a texel whose lightmap is saturated: a glowing surface's own, which no bake lights)
+    # (and not a texel whose lightmap is saturated: a glowing surface's own, which no bake lights; a plain page's, at
+    # white: a mod's RGBM page, docs/mods.md "encoding rgbm", goes past 1 and its glowing texels are not told so)
     dark_bake = paged & (a["low"] < a["page"] / ANCHOR_RANGE) & ~lamp_surface(tris, words, tri) & (a["page"] < 0.98)
     bad = int(np.count_nonzero(a["bad"]))
     nan = int(np.count_nonzero(a["bad"] & 1))

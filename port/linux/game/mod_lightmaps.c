@@ -24,6 +24,15 @@ It is written "lm1-" and 16 lower-case hexadecimal digits. It is the same
 for every bitmap of the layout, at any size, and changes with any surface's
 corner. tools/lightmap_fingerprint.py prints a map's (docs/mods.md).
 
+The layout file can say how its pages hold their light, after the
+fingerprint: "encoding rgbm" (light past white: each page A8R8G8B8, its
+light its color times its alpha times MOD_LIGHTMAP_RGBM_RANGE, the same
+units as a plain page's below white). With no such line its pages are
+plain, a page's color its light, at most white ("encoding plain" says so
+too, but a build from before encodings refuses any line). Any other word
+refuses the file. The words' letters may be in either case, as the
+fingerprint's digits.
+
 The picture check (with no fingerprint) compares each page of the mod's
 lightmap with the map's of the same index: the mod's page reduced to the
 map's size (each of the map's pixels the mean of the mod's under it), both
@@ -350,13 +359,40 @@ void mod_lightmap_fingerprint_text(
 	return;
 }
 
+/* (mod_lightmap_sidecar_parse) whether the bytes are the word, of its
+length, with its letters in either case, as the fingerprint's digits are */
+static boolean layout_word_is(
+	char const *bytes,
+	unsigned long length,
+	char const *word)
+{
+	unsigned long index;
+
+	if (strlen(word) != length)
+		return FALSE;
+	for (index = 0; index < length; index++)
+	{
+		char letter = bytes[index];
+
+		if (letter >= 'A' && letter <= 'Z')
+			letter = (char)(letter - 'A' + 'a');
+		if (letter != word[index])
+			return FALSE;
+	}
+	return TRUE;
+}
+
 boolean mod_lightmap_sidecar_parse(
 	char const *bytes,
 	unsigned long size,
-	char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE])
+	char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE],
+	long *encoding)
 {
+	static char const keyword[] = "encoding";
+	static char const *const encodings[NUMBER_OF_MOD_LIGHTMAP_ENCODINGS] = { "plain", "rgbm" };
 	unsigned long cursor = 0;
 
+	*encoding = _mod_lightmap_encoding_plain;
 	/* (lines of "#" and blank lines, then the fingerprint, then only space) */
 	while (cursor < size)
 	{
@@ -394,7 +430,45 @@ boolean mod_lightmap_sidecar_parse(
 		memcpy(text, "lm1-", 4);
 		text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE - 1] = 0;
 	}
-	for (cursor += MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE - 1; cursor < size; cursor++)
+	cursor += MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE - 1;
+	/* (then, after space, "encoding" and one of the encodings' names on
+	its line, at most once, their letters in either case: a word not known
+	refuses the file, so that a build that does not know an encoding draws
+	the map's lightmap rather than misread the mod's) */
+	if (cursor < size && bytes[cursor] != ' ' && bytes[cursor] != '\t' && bytes[cursor] != '\r' && bytes[cursor] != '\n')
+	{
+		return FALSE;
+	}
+	while (cursor < size && (bytes[cursor] == ' ' || bytes[cursor] == '\t' || bytes[cursor] == '\r' || bytes[cursor] == '\n'))
+		cursor++;
+	if (size - cursor >= sizeof(keyword) - 1 && layout_word_is(bytes + cursor, sizeof(keyword) - 1, keyword))
+	{
+		unsigned long start;
+		long index;
+
+		cursor += sizeof(keyword) - 1;
+		if (cursor >= size || (bytes[cursor] != ' ' && bytes[cursor] != '\t'))
+			return FALSE;
+		while (cursor < size && (bytes[cursor] == ' ' || bytes[cursor] == '\t'))
+			cursor++;
+		start = cursor;
+		while (cursor < size && bytes[cursor] != ' ' && bytes[cursor] != '\t' && bytes[cursor] != '\r' &&
+			bytes[cursor] != '\n')
+		{
+			cursor++;
+		}
+		for (index = 0; index < NUMBER_OF_MOD_LIGHTMAP_ENCODINGS; index++)
+		{
+			if (layout_word_is(bytes + start, cursor - start, encodings[index]))
+				break;
+		}
+		if (index == NUMBER_OF_MOD_LIGHTMAP_ENCODINGS)
+		{
+			return FALSE;
+		}
+		*encoding = index;
+	}
+	for (; cursor < size; cursor++)
 	{
 		if (bytes[cursor] != ' ' && bytes[cursor] != '\t' && bytes[cursor] != '\r' && bytes[cursor] != '\n')
 			return FALSE;

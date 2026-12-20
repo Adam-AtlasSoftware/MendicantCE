@@ -6,7 +6,7 @@ import math
 import struct
 
 GLSL = {4: "FAbs", 6: "FSign", 8: "Floor", 30: "Log2", 73: "FindILsb", 17: "Acos", 18: "Atan", 25: "Atan2", 26: "Pow", 27: "Exp", 31: "Sqrt",
-        32: "InverseSqrt", 37: "FMin", 40: "FMax", 43: "FClamp", 45: "SClamp", 46: "FMix", 49: "SmoothStep",
+        32: "InverseSqrt", 37: "FMin", 38: "UMin", 40: "FMax", 43: "FClamp", 45: "SClamp", 46: "FMix", 49: "SmoothStep",
         66: "Length", 68: "Cross", 69: "Normalize"}
 
 
@@ -222,6 +222,8 @@ def run(module, inputs, sample):
                 r = _map(lambda x: _div(1.0, _sqrt(x)), a[0])
             elif name == "FMin":
                 r = _map(_fmin, a[0], a[1])
+            elif name == "UMin":
+                r = _map(min, a[0], a[1])
             elif name == "FMax":
                 r = _map(_fmax, a[0], a[1])
             elif name in ("FClamp", "SClamp"):
@@ -308,14 +310,29 @@ def run(module, inputs, sample):
             values[result] = _map(lambda x, y: x != y, v[0], v[1])
         elif opcode == 177:
             values[result] = _map(lambda x, y: x < y, v[0], v[1])
-        elif opcode == 124:  # OpBitcast (floats to uints, uints to floats)
+        elif opcode == 124:  # OpBitcast (floats to uints, uints to floats; integers to signed or unsigned)
+            kind = module.types[result_type]
+            if kind[0] == 23:  # (a vector's: its parts')
+                kind = module.types[kind[1][0]]
+
             def cast(x):
                 if isinstance(x, float):
                     return struct.unpack("I", struct.pack("f", x))[0] if math.isfinite(x) else 0x7f800000
+                if kind[0] == 21:
+                    x &= 0xffffffff
+                    return x - (1 << 32) if kind[1][1] and x >> 31 else x
                 return struct.unpack("f", struct.pack("I", x & 0xffffffff))[0]
             values[result] = _map(cast, v[0])
         elif opcode == 199:
             values[result] = _map(lambda x, y: x & y, v[0], v[1])
+        elif opcode == 83:  # OpCopyObject (GLSL's nonuniformEXT)
+            values[result] = v[0]
+        elif opcode == 194:  # OpShiftRightLogical
+            values[result] = _map(lambda x, y: (x & 0xffffffff) >> y, v[0], v[1])
+        elif opcode == 154:  # OpAny
+            values[result] = any(v[0])
+        elif opcode == 176:  # OpULessThan
+            values[result] = _map(lambda x, y: x < y, v[0], v[1])
         elif opcode == 195:  # OpShiftRightArithmetic
             values[result] = _map(lambda x, y: x >> y, v[0], v[1])
         elif opcode == 196:  # OpShiftLeftLogical

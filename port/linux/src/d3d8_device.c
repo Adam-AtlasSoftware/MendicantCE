@@ -542,7 +542,9 @@ struct draw_inputs
 	(XGPU_TEXTURE_MODES_NORMAL_MAP, _ORM_MAP) its maps, as
 	halo_model_material_maps told them, give where its texture 0 is the one
 	they were told with, taken as each draw is made (material_modes_told);
-	as a record plays, the recorded draw's */
+	as a record plays, the recorded draw's. With them, the stages whose
+	texture is a mod's RGBM lightmap page (XGPU_TEXTURE_MODES_LIGHTMAP_RGBM,
+	as halo_lightmap_page told them) */
 	uint32_t material_modes;
 	/* display.rt_reflections (and the ray-traced lighting's reflections):
 	the reflection the draw's code tags it with (halo_rt_reflection:
@@ -4313,10 +4315,15 @@ void WINAPI D3DDevice_SetTextureState_BumpEnv(DWORD stage, D3DTEXTURESTAGESTATET
 	texture_state_set(stage, type, value);
 }
 
+static void lightmap_page_unbound(DWORD stage);
+
 void WINAPI D3DDevice_SetTexture(DWORD stage, D3DBaseTexture *texture)
 {
 	if (stage < D3DTSS_MAXSTAGES)
+	{
 		device.textures[stage] = texture;
+		lightmap_page_unbound(stage);
+	}
 }
 
 /* (xgpu.h) an MCC texture's header about to be freed: no stage keeps it */
@@ -4326,7 +4333,10 @@ void xgpu_mcc_texture_unbind(const DWORD *resource)
 
 	for (stage = 0; stage < D3DTSS_MAXSTAGES; stage++)
 		if ((const DWORD *)device.textures[stage] == resource)
+		{
 			device.textures[stage] = NULL;
+			lightmap_page_unbound(stage);
+		}
 }
 
 void WINAPI D3DDevice_SetPalette(DWORD stage, D3DPalette *palette)
@@ -5172,14 +5182,70 @@ void halo_model_material_maps(unsigned int normal_map, unsigned int orm_map)
 	}
 }
 
+/* ---------- a mod's RGBM lightmap pages (xgpu.h's XGPU_TEXTURE_MODES_LIGHTMAP_RGBM)
+
+The structure's passes (rasterizer_xbox_environment.c, and the transparent
+geometry's effects and glass, rasterizer_xbox_transparent_geometry.c) tell
+each lightmap page they set a texture to, right after setting it, and how
+its texels hold its light (port/linux/game/mod_bitmaps.c's
+mod_bitmaps_lightmap_encoding: a mod's layout file's "encoding rgbm"): the
+draws with that texture in that stage read it so. Setting the stage's
+texture again forgets it (D3DDevice_SetTexture: the texture cache's entry,
+which is what the device holds, is another bitmap's once the page is let
+go of), and so does the texture cache letting every texture go
+(halo_lightmap_pages_forget: its flush, and a map's unloading). */
+static const D3DBaseTexture *lightmap_rgbm_pages[4];
+
+void halo_lightmap_page(int stage, long encoding)
+{
+	if (stage >= 0 && stage < 4)
+		lightmap_rgbm_pages[stage] = encoding == 1 /* _mod_lightmap_encoding_rgbm */ ? device.textures[stage] : NULL;
+}
+
+/* (D3DDevice_SetTexture) the stage's texture set: no page told, until it
+is told again */
+static void lightmap_page_unbound(DWORD stage)
+{
+	if (stage < 4)
+		lightmap_rgbm_pages[stage] = NULL;
+}
+
+/* (source/cache/xbox_texture_cache.c's texture_cache_flush) no texture
+held: no page told */
+void halo_lightmap_pages_forget(void)
+{
+	DWORD stage;
+
+	for (stage = 0; stage < 4; stage++)
+		lightmap_page_unbound(stage);
+}
+
+/* whether the backend reads RGBM lightmap pages (mod_bitmaps.c leaves a
+mod's out where it cannot) */
+int halo_lightmap_rgbm_drawn(void)
+{
+	return xgpu_backend_capabilities.lightmap_rgbm != 0;
+}
+
 /* the material bits of the draw's pixel key (before pipeline_derived): its
-maps, where texture 0 is the one they were told with (draw_inputs'
+maps, where texture 0 is the one they were told with, and its RGBM lightmap
+pages, each where its stage's texture is the one told (draw_inputs'
 material_modes, taken from it as each draw is made but a record's) */
 static DWORD material_modes_told(void)
 {
+	DWORD modes = 0;
+	int stage;
+
+	for (stage = 0; stage < 4; stage++)
+	{
+		if (lightmap_rgbm_pages[stage] && device.textures[stage] == lightmap_rgbm_pages[stage] &&
+			device.textures[stage]->Data)
+			modes |= XGPU_TEXTURE_MODES_LIGHTMAP_RGBM(stage);
+	}
 	if (!material.base || device.textures[0] != material.base || !device.textures[0]->Data)
-		return 0;
-	return (material.normal ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) | (material.orm ? XGPU_TEXTURE_MODES_ORM_MAP : 0);
+		return modes;
+	return modes | (material.normal ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) |
+		(material.orm ? XGPU_TEXTURE_MODES_ORM_MAP : 0);
 }
 
 static DWORD material_modes(void)
@@ -5197,7 +5263,7 @@ static void material_send(void)
 	only that it had them; stand-ins, as the backend draws none) */
 	unsigned int normal = journal_playing ? 0 : material.normal, orm = journal_playing ? 0 : material.orm;
 
-	if (!material_modes())
+	if (!(material_modes() & XGPU_TEXTURE_MODES_MATERIAL))
 		return;
 	sampler_describe(0, TRUE, FALSE, FALSE, &sampler);
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_ADDRESS_WRAP;
@@ -7993,9 +8059,9 @@ static BOOL retained_context_make(struct retained_context *context, struct verte
 	RETAINED_TAKE(hud_meter, flag);
 	number = material_modes();
 	RETAINED_TAKE(material_modes, (uint32_t)number);
-	number = number ? material.normal : 0;
+	number = (number & XGPU_TEXTURE_MODES_MATERIAL) ? material.normal : 0;
 	RETAINED_TAKE(material_normal, (uint32_t)number);
-	number = material_modes() ? material.orm : 0;
+	number = (material_modes() & XGPU_TEXTURE_MODES_MATERIAL) ? material.orm : 0;
 	RETAINED_TAKE(material_orm, (uint32_t)number);
 	number = (long)rt_reflection_tag();
 	RETAINED_TAKE(rt_reflection, (uint32_t)number);
@@ -8489,6 +8555,7 @@ static BOOL prepare_draw(BOOL immediate, unsigned long primitive)
 	facts.lightmap_stage = ((pipeline_key.pixel.texture_modes >> 10) & 0x1f) == XGPU_TEXTURE_PROJECT2D &&
 		pipeline_key.pixel.sampler_type[2] == _xgpu_sampler_2d &&
 		D3D__TextureState[2][D3DTSS_MAGFILTER] == D3DTEXF_LINEAR;
+	facts.lightmap_rgbm = xgpu_lightmap_rgbm_page(pipeline_key.pixel.texture_modes, pipeline_key.pixel.sampler_type[2]);
 	/* (display.ambient_occlusion "world": its light, where its window is
 	given and the draw takes it: world_ao_key) */
 	facts.world = world_ao_key(XGPU_AMBIENT_OCCLUSION_LIGHT_NONE);
@@ -12980,19 +13047,24 @@ bitmap its base map is drawn now (the journal's material_maps: the mods'
 or the MCC import's material maps), where the record's draw has none: 0
 none. The draw is played again with them (journal_play), as a walk now
 draws it (halo_model_material_maps), so that a record made without them,
-a shipped one, makes their pipelines too. (A draw that is no model's with
-the same texture 0 makes one more pipeline, unused.) */
+a shipped one, makes their pipelines too; with the record's other bits
+(its RGBM lightmap pages, XGPU_TEXTURE_MODES_LIGHTMAP_RGBM) kept. (A draw
+that is no model's with the same texture 0 makes one more pipeline,
+unused.) */
 static DWORD journal_material_twin(const struct journal_state *state)
 {
 	unsigned long maps;
 
-	if (state->inputs.material_modes || state->textures[0].kind != _journal_object_bitmap || !journal.bitmaps ||
+	if ((state->inputs.material_modes & XGPU_TEXTURE_MODES_MATERIAL) || state->textures[0].kind != _journal_object_bitmap ||
+		!journal.bitmaps ||
 		!journal.bitmaps->material_maps || !device.textures[0] || !device.textures[0]->Data)
 	{
 		return 0;
 	}
 	maps = journal.bitmaps->material_maps(state->textures[0].value);
-	return ((maps & HALO_GPU_JOURNAL_NORMAL_MAP) ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) |
+	if (!(maps & (HALO_GPU_JOURNAL_NORMAL_MAP | HALO_GPU_JOURNAL_ORM_MAP)))
+		return 0;
+	return state->inputs.material_modes | ((maps & HALO_GPU_JOURNAL_NORMAL_MAP) ? XGPU_TEXTURE_MODES_NORMAL_MAP : 0) |
 		((maps & HALO_GPU_JOURNAL_ORM_MAP) ? XGPU_TEXTURE_MODES_ORM_MAP : 0);
 }
 
@@ -13031,7 +13103,7 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 			inputs.material_modes = (uint32_t)twin;
 			D3DDevice_DrawVertices((D3DPRIMITIVETYPE)state->primitive, state->start,
 				journal_vertices(state->primitive, state->count));
-			inputs.material_modes = 0;
+			inputs.material_modes = state->inputs.material_modes;
 		}
 		break;
 	case JOURNAL_DRAW_INDEXED:
@@ -13055,7 +13127,7 @@ static void journal_play(unsigned long op, const struct journal_state *state)
 			inputs.material_modes = (uint32_t)twin;
 			D3DDevice_DrawIndexedVertices((D3DPRIMITIVETYPE)state->primitive,
 				journal_vertices(state->primitive, state->count), indices);
-			inputs.material_modes = 0;
+			inputs.material_modes = state->inputs.material_modes;
 		}
 		break;
 	case JOURNAL_DRAW_IMMEDIATE:

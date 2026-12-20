@@ -2718,12 +2718,22 @@ static unsigned int lightmap_cubic(struct module *m, unsigned int image, unsigne
 	return fadd(m, 4, fscale(m, 4, row[0], extract(m, g0, 1)), fscale(m, 4, row[1], extract(m, g1, 1)));
 }
 
+/* the structure's lightmap pass's light past white: its lightmap (texture
+2) a mod's RGBM page, drawn into display.hdr's half floats (xgpu.h's
+XGPU_TEXTURE_MODES_LIGHTMAP_RGBM, xgpu_draw_derive's XGPU_HDR_LIGHTS): the
+combiners' colour not clamped above, the pixel's held at the lights' white */
+static BOOL lightmap_past_white(const struct xgpu_pixel_program *program)
+{
+	return (program->hdr & XGPU_HDR_LIGHTS) && (program->lightmap_rgbm & (1 << 2)) &&
+		program->stages[2].sampler == _xgpu_sampler_2d;
+}
+
 /* the stage's lookup at coordinates (a vec4); where the shader draws the
 border, the texel mixed with the border color by how much of the lookup's
 footprint is inside the texture along each axis the border is on (xgpu_msl.c
 border_mix: with the nearest texel, all or none; filtered linearly, the half
 texel either side of the edge shares it with the border) */
-static unsigned int sample(struct module *m, struct pixel_state *state, int stage, unsigned int coordinates)
+static unsigned int sample_texel(struct module *m, struct pixel_state *state, int stage, unsigned int coordinates)
 {
 	unsigned char sampler = state->program->stages[stage].sampler;
 	unsigned int border = state->options->border[stage] & (sampler == _xgpu_sampler_3d ? 7 : 3);
@@ -2850,6 +2860,35 @@ static unsigned int sample(struct module *m, struct pixel_state *state, int stag
 		texel = ext3(m, GLSL_F_MIX, m->t_v4, uniform(m, U_TEXTURE_BORDER, stage), texel, splat(m, 4, inside));
 	}
 	return texel;
+}
+
+/* a colour (a vec3, not negative) held at a ceiling with its hue: where its
+brightest channel is past the ceiling, scaled down to put it there, its
+channels' ratios kept (the RGBM lightmap's light, xgpu.h's
+XGPU_TEXTURE_MODES_LIGHTMAP_RGBM) */
+static unsigned int hue_held(struct module *m, unsigned int colour, float ceiling)
+{
+	unsigned int brightest = ext2(m, GLSL_F_MAX, m->t_float, extract(m, colour, 0), ext2(m, GLSL_F_MAX, m->t_float,
+		extract(m, colour, 1), extract(m, colour, 2)));
+
+	return fscale(m, 3, colour, fdiv(m, 1, constant_float(m, ceiling), fmax_scalar(m, 1, brightest, ceiling)));
+}
+
+/* the stage's lookup (sample_texel), a mod's RGBM lightmap page's decoded
+(xgpu.h's XGPU_TEXTURE_MODES_LIGHTMAP_RGBM) in any stage that reads one: its
+color times its alpha times the range, held at white, or, the structure's
+lightmap pass's (texture 2) drawn past white (lightmap_past_white), at the
+lights' white, each with its hue (hue_held), its alpha 1, a plain page's */
+static unsigned int sample(struct module *m, struct pixel_state *state, int stage, unsigned int coordinates)
+{
+	unsigned int texel = sample_texel(m, state, stage, coordinates), light;
+	float ceiling;
+
+	if (!(state->program->lightmap_rgbm & (1 << stage)) || state->program->stages[stage].sampler != _xgpu_sampler_2d)
+		return texel;
+	ceiling = stage == 2 && lightmap_past_white(state->program) ? XGPU_HDR_LIGHTS_WHITE_VALUE : 1.0f;
+	light = fscale(m, 3, xyz(m, texel), fmul(m, 1, extract(m, texel, 3), constant_float(m, XGPU_LIGHTMAP_RGBM_RANGE)));
+	return vec4_of(m, hue_held(m, light, ceiling), constant_float(m, 1.0f));
 }
 
 /* a vec4 of the parts (floats) */
@@ -3361,7 +3400,7 @@ static unsigned int final_input(struct module *m, struct pixel_state *state, con
 
 	if (input->mapping == XGPU_MAP_UNSIGNED_INVERT)
 		return fsub(m, count, constant_splat(m, count, 1.0f), saturate(m, count, value));
-	if (XGPU_HDR_IS_UNCLAMPED(state->program->hdr) && !alpha_portion)
+	if ((XGPU_HDR_IS_UNCLAMPED(state->program->hdr) || lightmap_past_white(state->program)) && !alpha_portion)
 		return fmax_scalar(m, count, value, 0.0f);
 	return saturate(m, count, value);
 }
@@ -3421,9 +3460,9 @@ static void combiner_stage(struct module *m, struct pixel_state *state, int stag
 		const struct xgpu_combiner_portion *part = &combiner->portions[portion];
 		BOOL alpha = portion == 1;
 		int count = alpha ? 1 : 3;
-		/* (display.hdr's XGPU_HDR_UNCLAMPED: the colour not above, a half
-		float's largest) */
-		float most = !alpha && XGPU_HDR_IS_UNCLAMPED(program->hdr) ? 65504.0f : 1.0f;
+		/* (display.hdr's XGPU_HDR_UNCLAMPED, and an RGBM lightmap's light
+		past white: the colour not above, a half float's largest) */
+		float most = !alpha && (XGPU_HDR_IS_UNCLAMPED(program->hdr) || lightmap_past_white(program)) ? 65504.0f : 1.0f;
 		unsigned int a, b, c, d;
 
 		a = combiner_input(m, state, &part->inputs[0], alpha, stage, combiner);
@@ -5430,14 +5469,23 @@ static unsigned int dynamic_light_sum_classic(struct module *m, struct pixel_sta
 
 /* dynamic_light_add(base, light): the light added to the base under the
 shoulder, in linear space; the base as it is (saturated) where there is no
-light, as the shoulder gives it, but for its rounding there and back */
+light, as the shoulder gives it, but for its rounding there and back. A base
+past white (an RGBM lightmap's, lightmap_past_white) is held at the lights'
+white with its hue instead (hue_held); the lights are added under the
+shoulder to its part up to white (and, with display.hdr, rolled off past
+white toward the lights' white, as for any base), its part past white is
+added after as it is, and the sum is held at the lights' white with its hue
+(its brightest channel there, in linear light) */
 static unsigned int dynamic_light_add_classic(struct module *m, struct pixel_state *state, unsigned int base,
 	unsigned int light, BOOL hdr)
 {
-	unsigned int grid2, brightest, had, room, gamma, lit, added, after, any_light, result_variable;
+	unsigned int grid2, brightest, had, room, gamma, lit, added, after, any_light, result_variable, beyond = 0;
+	BOOL past_white = hdr && lightmap_past_white(state->program);
 
 	result_variable = local(m, &state->locals, m->t_v3);
-	store(m, result_variable, saturate(m, 3, base));
+	if (past_white)
+		base = hue_held(m, fmax_scalar(m, 3, base, 0.0f), XGPU_HDR_LIGHTS_WHITE_VALUE);
+	store(m, result_variable, past_white ? base : saturate(m, 3, base));
 	any_light = op1(m, OP_ANY, m->t_bool, op2(m, OP_F_UNORD_NOT_EQUAL, m->t_bv3, light,
 		constant_splat(m, 3, 0.0f)));
 	added = id_new(m);
@@ -5450,7 +5498,12 @@ static unsigned int dynamic_light_add_classic(struct module *m, struct pixel_sta
 		extract(m, light, 2)));
 	light = fadd(m, 3, light, splat(m, 3, fmul(m, 1, fmax_scalar(m, 1, fsub(m, 1, brightest, constant_float(m, 1.0f)), 0.0f),
 		extract(m, grid2, 2))));
-	had = ext2(m, GLSL_POW, m->t_v3, saturate(m, 3, base), constant_splat(m, 3, 2.2f));
+	had = ext2(m, GLSL_POW, m->t_v3, past_white ? base : saturate(m, 3, base), constant_splat(m, 3, 2.2f));
+	if (past_white)
+	{
+		beyond = fmax_scalar(m, 3, fsub(m, 3, had, constant_splat(m, 3, 1.0f)), 0.0f);
+		had = ext2(m, GLSL_F_MIN, m->t_v3, had, constant_splat(m, 3, 1.0f));
+	}
 	room = fmax_scalar(m, 3, fsub(m, 3, constant_splat(m, 3, 1.0f), had), (float)1.0e-3);
 	gamma = constant_splat(m, 3, (float)(1.0 / 2.2));
 	lit = fadd(m, 3, had, fmul(m, 3, room, fsub(m, 3, constant_splat(m, 3, 1.0f),
@@ -5466,6 +5519,8 @@ static unsigned int dynamic_light_add_classic(struct module *m, struct pixel_sta
 		lit = fadd(m, 3, lit, fmul(m, 3, white_room, fsub(m, 3, constant_splat(m, 3, 1.0f),
 			ext1(m, GLSL_EXP, m->t_v3, fdiv(m, 3, fneg(m, 3, past), white_room)))));
 	}
+	if (past_white)
+		lit = hue_held(m, fadd(m, 3, lit, beyond), XGPU_HDR_LIGHTS_WHITE);
 	store(m, result_variable, ext2(m, GLSL_POW, m->t_v3, lit, gamma));
 	branch(m, after);
 	label_at(m, after);
@@ -7357,9 +7412,11 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 		op(&m, OP_ATOMIC_I_ADD, m.t_uint, 4, operands);
 	}
 	/* (display.hdr: the dynamic lights' light past white, to their white
-	in the display's gamma: xgpu_hdr.h) */
+	in the display's gamma: xgpu_hdr.h; an RGBM lightmap's light past white,
+	lightmap_past_white, held there with its hue) */
 	if (!program->source_blend && (program->hdr & XGPU_HDR_LIGHTS))
-		result = vec4_of(&m, fclamp(&m, 3, xyz(&m, result), 0.0f, XGPU_HDR_LIGHTS_WHITE_VALUE),
+		result = vec4_of(&m, lightmap_past_white(program) ? hue_held(&m, fmax_scalar(&m, 3, xyz(&m, result), 0.0f),
+			XGPU_HDR_LIGHTS_WHITE_VALUE) : fclamp(&m, 3, xyz(&m, result), 0.0f, XGPU_HDR_LIGHTS_WHITE_VALUE),
 			saturate(&m, 1, extract(&m, result, 3)));
 	/* (a screen effect's pass, the view's light past white kept) */
 	else if (!program->source_blend && XGPU_HDR_IS_UNCLAMPED(program->hdr))

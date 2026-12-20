@@ -161,6 +161,12 @@ pixels read at once into buffer and made the hardware's */
 boolean mod_bitmaps_read(struct bitmap_data *bitmap, void *buffer);
 /* whether a bitmap is a mod's, drawn for the map's (its pixels not the map's) */
 boolean mod_bitmaps_drawn(struct bitmap_data const *bitmap);
+/* a lightmap page's encoding (_mod_lightmap_encoding_*): plain unless it is
+a page of a mod's lightmap taken for its BSP whose layout file says another */
+long mod_bitmaps_lightmap_encoding(struct bitmap_data const *bitmap);
+/* whether a lightmap with an encoding but plain has been taken since the
+game began (kept once it is let go of) */
+boolean mod_bitmaps_lightmap_rgbm_taken(void);
 /* whether a bitmap is a mod's (whose linear rows are padded as they load) */
 boolean mod_bitmaps_contain(struct bitmap_data const *bitmap);
 /* the map's size of what a bitmap draws to its own: 1 for the map's own
@@ -187,9 +193,23 @@ long mod_bitmaps_waiting_count(void);
 /* the structure bsp's lightmap layout fingerprint, and as text */
 unsigned long long mod_lightmap_fingerprint(struct structure_bsp const *structure_bsp);
 void mod_lightmap_fingerprint_text(unsigned long long fingerprint, char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE]);
-/* the fingerprint a lightmap's layout file holds, lower case: FALSE if it
-holds none */
-boolean mod_lightmap_sidecar_parse(char const *bytes, unsigned long size, char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE]);
+/* how a mod's lightmap's pages hold their light (its layout file's
+"encoding"): plain, as the map's, or RGBM (xgpu.h's
+XGPU_TEXTURE_MODES_LIGHTMAP_RGBM) */
+enum
+{
+	_mod_lightmap_encoding_plain,
+	_mod_lightmap_encoding_rgbm,
+	NUMBER_OF_MOD_LIGHTMAP_ENCODINGS
+};
+/* an RGBM page's light: its color times its alpha times this */
+#define MOD_LIGHTMAP_RGBM_RANGE 4.f
+
+/* the fingerprint a lightmap's layout file holds, lower case, and its
+encoding (plain where it says none): FALSE if it holds none, or says what
+is not known */
+boolean mod_lightmap_sidecar_parse(char const *bytes, unsigned long size, char text[MOD_LIGHTMAP_FINGERPRINT_TEXT_SIZE],
+	long *encoding);
 /* the bytes of a page's first level, 0 for a format the picture check
 cannot read */
 unsigned long mod_lightmap_page_size(struct bitmap_data const *bitmap);

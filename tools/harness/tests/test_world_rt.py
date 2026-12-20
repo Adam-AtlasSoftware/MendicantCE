@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named"]
+CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named", "lightmap"]
 GAME = "port/linux/game/world_rt.c"
 CONTROLS = [
     # a material a draw makes sent with the next frame's, after the draw naming it (a stream's first frame composed
@@ -67,6 +67,14 @@ CONTROLS = [
     ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)", "\t\tif (slot->sent)", "render"),
     ("\t\tif (slot->sent && header == slot->header && serial == slot->serial)",
      "\t\tif (header == slot->header && serial == slot->serial)", "render"),
+    # a lightmap page's encoding not sent again where it changed (a mod's RGBM lightmap taken while the map plays),
+    # or its size sent again whatever changed
+    ("\t\tif (slot->size_sent && (size ^ slot->size) != WORLD_RT_LIGHTMAP_RGBM)", "\t\tif (slot->size_sent)", "lightmap"),
+    ("\t\tif (slot->size_sent && (size ^ slot->size) != WORLD_RT_LIGHTMAP_RGBM)", "\t\tif (slot->size_sent && size == slot->size)",
+     "lightmap"),
+    # ... or the eviction looked for with no RGBM lightmap taken (stock reads each page's size again)
+    ("\tevicted = world_rt_source_lightmap_rgbm_taken() && evictions != world_rt.lightmap_evictions;",
+     "\tevicted = evictions != world_rt.lightmap_evictions;", "lightmap"),
     # ... or the alpha-tested material's alpha map not its slot
     ("\t\tworld_rt_slot_ex(&source->maps[source->alpha_map], 0, 1) : 0;", "\t\t0 : 0;", "render"),
     # a model's triangles left in its model's space (not each node's), or not turned to face out

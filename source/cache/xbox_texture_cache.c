@@ -867,6 +867,14 @@ void texture_cache_flush(
 	IDirect3DDevice8_KickPushBuffer(global_d3d_device);
 	IDirect3DDevice8_IsBusy(global_d3d_device);
 	lruv_flush(xbox_texture_cache_globals.cache);
+	/* port: no texture held, so no lightmap page the renderer was told of
+	(port/linux/src/d3d8_device.c; texture_cache_close, as a map unloads,
+	too) */
+	{
+		extern void halo_lightmap_pages_forget(void);
+
+		halo_lightmap_pages_forget();
+	}
 
 	return;
 }

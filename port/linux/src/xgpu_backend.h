@@ -92,6 +92,10 @@ struct xgpu_backend_capabilities
 	/* display.hdr: an RGBA16F back buffer, the draws' tags carried out
 	(xgpu_hdr.h), the tone map and an HDR display's encoding */
 	BOOL hdr;
+	/* a mod's RGBM lightmap pages read (xgpu.h's
+	XGPU_TEXTURE_MODES_LIGHTMAP_RGBM; d3d8_device.c's halo_lightmap_rgbm_drawn:
+	a mod's left out where they are not) */
+	BOOL lightmap_rgbm;
 	/* display.output_depth: an RGBA16 (unsigned normalized) SDR back
 	buffer, and its last pass dithered to the swapchain's 8 or 10 bits */
 	BOOL deep_sdr;

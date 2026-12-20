@@ -629,6 +629,14 @@ static uint32_t numbering_find(struct numbering *numbering, const void *definiti
 
 /* ---------- the backend's life */
 
+/* INITIALIZE's answer's hdr (xgpu_stream.h's XGPU_STREAM_HDR_*: the Vulkan
+host says both, Metal's display.hdr alone) */
+static void capabilities_hdr(uint8_t hdr)
+{
+	xgpu_backend_capabilities.hdr = (hdr & XGPU_STREAM_HDR_DISPLAY) != 0;
+	xgpu_backend_capabilities.lightmap_rgbm = (hdr & XGPU_STREAM_HDR_LIGHTMAP_RGBM) != 0;
+}
+
 void xgpu_backend_initialize(void)
 {
 	struct xgpu_stream_ring *ring;
@@ -706,7 +714,7 @@ void xgpu_backend_initialize(void)
 	xgpu_backend_capabilities.sample_mask = stream.capabilities.sample_mask;
 	xgpu_backend_capabilities.mixed_constant_blend = stream.capabilities.mixed_constant_blend;
 	xgpu_backend_capabilities.dynamic_lights = stream.capabilities.dynamic_lights;
-	xgpu_backend_capabilities.hdr = stream.capabilities.hdr;
+	capabilities_hdr(stream.capabilities.hdr);
 	xgpu_backend_capabilities.deep_sdr = stream.capabilities.deep_sdr;
 	xgpu_backend_capabilities.ray_queries = (stream.capabilities.ray_queries & 1u) != 0;
 	xgpu_backend_capabilities.pt_recommended = (stream.capabilities.ray_queries & 2u) != 0;

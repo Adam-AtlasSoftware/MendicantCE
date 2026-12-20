@@ -45,8 +45,9 @@
 // word 0: a lightmap page's size from its bitmap tag (width | height << 16; 0 not a lightmap page), known with the
 // light pass on although its texels are never loaded (engine-still lane; the live bake's store density)
 #define SCENE_TEXTURE_LIGHTMAP_SIZE 0u
-// word 1: reserved (bindless lane)
-#define SCENE_TEXTURE_RESERVED 1u
+// word 1: the page's encoding: 1 a mod's RGBM page (its light its colour x its alpha x LT2_LIGHTMAP_RGBM_RANGE,
+// past white: docs/mods.md), 0 plain (world_rt.h's WORLD_RT_LIGHTMAP_RGBM, lt2_still_lightmap_sample)
+#define SCENE_TEXTURE_LIGHTMAP_ENCODING 1u
 
 // ---------- SCENE_MESH: one a mesh id, 4 words at SCENE_MESH_OFFSET + mesh * SCENE_MESH_WORDS, beside the mesh's
 // own 4-word record (RT_HIT_MESH), one copy (written as the mesh is made)

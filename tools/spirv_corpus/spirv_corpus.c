@@ -613,6 +613,89 @@ static void hdr_programs(void)
 		emit(name, "display.hdr's dynamic lights past white", xgpu_spirv_pixel_shader(&program, &options, &module),
 			&module);
 	}
+	/* (a mod's RGBM lightmap page, xgpu.h's XGPU_TEXTURE_MODES_LIGHTMAP_RGBM,
+	run on the CPU by tools/test_lightmap_rgbm_light.py: the pixel the page's
+	texel through combiner 0 (r0 = texel x 1) plus v0, in texture 2 held at
+	white (sdr), past it (hdr) and with the dynamic lights (lit), each beside
+	its plain twin; and in texture 1 and 0, the specular lightmap's and the
+	reflection mask's passes', held at white past white too) */
+	{
+		static const struct
+		{
+			const char *name;
+			int stage, rgbm, hdr, lit;
+		} light_cases[] =
+		{
+			{ "lightmap-rgbm-sdr", 2, 1, 0, 0 }, { "lightmap-plain-sdr", 2, 0, 0, 0 },
+			{ "lightmap-rgbm-hdr", 2, 1, 1, 0 }, { "lightmap-plain-hdr", 2, 0, 1, 0 },
+			{ "lightmap-rgbm-lit", 2, 1, 1, 1 }, { "lightmap-plain-lit", 2, 0, 1, 1 },
+			{ "lightmap-rgbm-stage1", 1, 1, 1, 0 }, { "lightmap-rgbm-stage0", 0, 1, 1, 0 },
+		};
+		int index, portion;
+
+		for (index = 0; index < (int)(sizeof(light_cases) / sizeof(light_cases[0])); index++)
+		{
+			memset(&program, 0, sizeof(program));
+			synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+			synthetic_stage(&program, light_cases[index].stage, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+			program.combiner_count = 1;
+			for (portion = 0; portion < 2; portion++)
+			{
+				struct xgpu_combiner_portion *part = &program.combiners[0].portions[portion];
+
+				part->inputs[0].reg = (unsigned char)(XGPU_REGISTER_T0 + light_cases[index].stage);
+				part->inputs[1].reg = XGPU_REGISTER_ZERO;
+				part->inputs[1].mapping = XGPU_MAP_UNSIGNED_INVERT;
+				part->inputs[2].reg = part->inputs[3].reg = XGPU_REGISTER_ZERO;
+				part->inputs[0].alpha = part->inputs[1].alpha = part->inputs[2].alpha = part->inputs[3].alpha =
+					(unsigned char)portion;
+				part->ab = XGPU_REGISTER_R0;
+				part->cd = XGPU_REGISTER_R1;
+			}
+			program.final.present = 1;
+			program.final.inputs[0].reg = program.final.inputs[1].reg = XGPU_REGISTER_ZERO;
+			program.final.inputs[2].reg = XGPU_REGISTER_R0;
+			program.final.inputs[3].reg = XGPU_REGISTER_V0;
+			program.final.inputs[4].reg = program.final.inputs[5].reg = XGPU_REGISTER_ZERO;
+			program.final.inputs[6].reg = XGPU_REGISTER_R0;
+			program.final.inputs[6].alpha = 1;
+			program.lightmap_rgbm = (unsigned char)(light_cases[index].rgbm ? 1 << light_cases[index].stage : 0);
+			if (light_cases[index].hdr)
+				program.hdr = XGPU_HDR_LIGHTS;
+			if (light_cases[index].lit)
+				program.dynamic_lights = XGPU_DYNAMIC_LIGHTS_ENVIRONMENT;
+			memset(&options, 0, sizeof(options));
+			options.input_samples = 1;
+			emit(light_cases[index].name, "a mod's RGBM lightmap page, run",
+				xgpu_spirv_pixel_shader(&program, &options, &module), &module);
+		}
+	}
+	/* (a mod's RGBM lightmap page, xgpu.h's XGPU_TEXTURE_MODES_LIGHTMAP_RGBM:
+	the structure's lightmap pass with its page in texture 2, held at white
+	(0), past it into the half floats (2), with the dynamic lights too (4),
+	each beside its plain twin (1, 3, 5); and the bit on a cube map's stage,
+	which no page is, read as plain (6 and its twin 7); and 0's plain twin
+	unclamped as a screen effect's pass is (XGPU_HDR_UNCLAMPED, 8): its
+	combiners' clamps those of the page's light past white) */
+	for (tag = 0; tag < 9; tag++)
+	{
+		synthetic_base(&program);
+		synthetic_stage(&program, 0, XGPU_TEXTURE_PROJECT2D, _xgpu_sampler_2d);
+		synthetic_stage(&program, 2, tag < 6 ? XGPU_TEXTURE_PROJECT2D : XGPU_TEXTURE_CUBEMAP,
+			tag < 6 ? _xgpu_sampler_2d : _xgpu_sampler_cube);
+		program.final.inputs[1].reg = XGPU_REGISTER_T2;
+		program.lightmap_rgbm = (unsigned char)(tag & 1 || tag == 8 ? 0 : 1 << 2);
+		if (tag >= 2 && tag < 6)
+			program.hdr = XGPU_HDR_LIGHTS;
+		if (tag == 8)
+			program.hdr = XGPU_HDR_UNCLAMPED;
+		if (tag >= 4 && tag < 6)
+			program.dynamic_lights = XGPU_DYNAMIC_LIGHTS_ENVIRONMENT;
+		memset(&options, 0, sizeof(options));
+		options.input_samples = 1;
+		snprintf(name, sizeof(name), "lightmap-rgbm%u", tag);
+		emit(name, "a mod's RGBM lightmap page", xgpu_spirv_pixel_shader(&program, &options, &module), &module);
+	}
 	/* (a self-illuminated surface's pass: its combiners twice, stage 0's
 	constants 0 the second time; a structure's lightmap pass with the
 	dynamic lights past white too) */

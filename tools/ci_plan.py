@@ -62,7 +62,8 @@ NO_BUILD_TESTS = [
     "tools/test_coop_checkpoint_recovery.py", "tools/test_mcc_checkpoint.py", "tools/test_checkpoint_thumbnail.py", "tools/test_hud_button_style.py",
     "tools/test_ci_plan.py", "tools/test_mcc_subtitles.py", "tools/test_render_manifest.py",
     "tools/test_preparation_coverage.py", "tools/test_loading_assets.py", "tools/test_rt2_bench.py",
-    "tools/test_rt2_light_colour.py", "tools/test_color_filter.py",
+    "tools/test_rt2_light_colour.py", "tools/test_color_filter.py", "tools/test_lightmap_rgbm.py",
+    "tools/test_lightmap_rgbm_light.py", "tools/test_lightmap_rgbm_plumbing.py",
 ]
 
 # The tests that read linux-x86_64's debug build, that job's (its Start the build's tests step)

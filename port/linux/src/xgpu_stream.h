@@ -590,6 +590,11 @@ struct xgpu_stream_mark_owner
 
 /* ---------- the backend's life */
 
+/* the bits of INITIALIZE's answer's hdr: display.hdr drawn, and a mod's
+RGBM lightmap pages read (xgpu.h's XGPU_TEXTURE_MODES_LIGHTMAP_RGBM) */
+#define XGPU_STREAM_HDR_DISPLAY 1u
+#define XGPU_STREAM_HDR_LIGHTMAP_RGBM 2u
+
 /* INITIALIZE's answer: xgpu_backend_capabilities, and the backend's own
 (the enhanced dynamic lights can be made: xgpu_backend_dynamic_lights_prepare) */
 struct xgpu_stream_capabilities
@@ -598,6 +603,9 @@ struct xgpu_stream_capabilities
 	int32_t most_samples;
 	int32_t most_anisotropy;
 	uint8_t sample_counting, bgra_vertex_colors, base_vertex, sample_mask;
+	/* (hdr: XGPU_STREAM_HDR_DISPLAY display.hdr's, and
+	XGPU_STREAM_HDR_LIGHTMAP_RGBM xgpu_backend_capabilities' lightmap_rgbm,
+	0 from an older host) */
 	uint8_t mixed_constant_blend, dynamic_lights, dynamic_lights_preparable, hdr;
 	/* display.ambient_occlusion "ray_traced": the backend traces the
 	occlusion's rays by the GPU's ray queries (bit 0 = VK_KHR_ray_query
@@ -2331,8 +2339,11 @@ its facts (XGPU_WORLD_RT_FACT_*). A list with no facts just before it, or
 of another count, has none (nothing known). (_TEXTURE_FACTS, id 0) two
 words a texture slot (count of them, at most XGPU_WORLD_RT_TEXTURES): the
 slot, and a lightmap page's size from its bitmap tag (width | height << 16),
-sent once a map as its material is made: with the pass on its texels are
-never loaded, so no header gives it (lt/scene_records.glsl's SCENE_TEXTURE) */
+its top bit set where the page is a mod's RGBM page (world_rt.h's
+WORLD_RT_LIGHTMAP_RGBM: its light past white), sent once a map as its
+material is made, and again where a mod's lightmap taken since changed its
+encoding: with the pass on its texels are never loaded, so no header gives
+it (lt/scene_records.glsl's SCENE_TEXTURE) */
 #define XGPU_WORLD_AO_MESH_INSTANCE_FACTS 11u
 #define XGPU_WORLD_AO_MESH_TEXTURE_FACTS 12u
 /* (_WATER_WAKES, id 0): live interactive water ripple/wake impulses

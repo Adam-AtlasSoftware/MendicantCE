@@ -203,6 +203,21 @@ XGPU_STREAM_MATERIAL_STAGE). Without either bit the draw is as it was */
 #define XGPU_TEXTURE_MODES_NORMAL_MAP 0x40000000u
 #define XGPU_TEXTURE_MODES_ORM_MAP 0x20000000u
 #define XGPU_TEXTURE_MODES_MATERIAL (XGPU_TEXTURE_MODES_NORMAL_MAP | XGPU_TEXTURE_MODES_ORM_MAP)
+/* a mod's lightmap whose pages hold light past white (docs/mods.md, its
+layout file's "encoding rgbm"; d3d8_device.c's halo_lightmap_page): the
+stage's texel, a 2D lookup of such a page, is RGBM, its light its color
+times its alpha times XGPU_LIGHTMAP_RGBM_RANGE, in a plain page's units (the
+alpha then 1, a plain page's). Held at white, its hue kept (its brightest
+channel at 1), but the structure's lightmap pass's lightmap (texture 2)
+drawn into display.hdr's half floats (xgpu_draw_derive's XGPU_HDR_LIGHTS),
+held at the lights' white instead (XGPU_HDR_LIGHTS_WHITE_VALUE), its
+combiners unclamped above: the textures' pass multiplies what it holds. A
+bit for each of the four stages (the specular lightmap's pass reads it as
+texture 1, the reflection's mask as texture 0). Without the bits the draw is
+as it was */
+#define XGPU_TEXTURE_MODES_LIGHTMAP_RGBM(stage) (0x00100000u << (stage))
+#define XGPU_TEXTURE_MODES_LIGHTMAP_RGBM_STAGES 0x00f00000u
+#define XGPU_LIGHTMAP_RGBM_RANGE 4.0f
 /* display.rt_reflections (docs/rt-plan/2-reflections.md, d3d8_device.c's
 halo_rt_reflection): a draw whose texture 3 is the game's reflection cube
 map (a CUBEMAP or DOT_REFLECT_SPECULAR lookup) has its texel traced through
@@ -257,6 +272,17 @@ texture modes and texture 0's sampler) */
 static __inline int xgpu_effect_untested(unsigned long texture_modes, unsigned int sampler_0)
 {
 	return (texture_modes & 0x1f) == 1 && sampler_0 == _xgpu_sampler_2d && !((texture_modes >> 10) & 0x3ff);
+}
+
+/* the draw's texture 2 a mod's RGBM lightmap page (XGPU_TEXTURE_MODES_LIGHTMAP_RGBM(2))
+read by a 2D lookup, PROJECT2D of a 2D texture: the structure's lightmap
+pass's, whose light goes past white into display.hdr's half floats
+(xgpu_manifest.h's xgpu_draw_facts' lightmap_rgbm; its pixel key's texture
+modes and texture 2's sampler) */
+static __inline int xgpu_lightmap_rgbm_page(unsigned long texture_modes, unsigned int sampler_2)
+{
+	return (texture_modes & XGPU_TEXTURE_MODES_LIGHTMAP_RGBM(2)) && ((texture_modes >> 10) & 0x1f) == 1 &&
+		sampler_2 == _xgpu_sampler_2d;
 }
 
 /* the vertex constants the per-pixel model lighting reads, in a uniform of

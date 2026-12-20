@@ -1203,7 +1203,9 @@ void xgpu_vulkan_rt_instance_moves(const struct xgpu_world_ao_instance_move *mov
 /* the scene's facts (#1699; lt/scene_records.glsl, ~/dev/rt2-scene-records.md).
 Taken: the next instances' (xgpu_stream.h's WORLD_AO_MESH _INSTANCE_FACTS,
 count pairs: object handle, XGPU_WORLD_RT_FACT_*) and the lightmap pages'
-sizes (_TEXTURE_FACTS: slot, width | height << 16) */
+sizes (_TEXTURE_FACTS: slot, width | height << 16, and the top bit a mod's
+RGBM page, world_rt.h's WORLD_RT_LIGHTMAP_RGBM: into the slot's
+SCENE_TEXTURE_LIGHTMAP_ENCODING) */
 void xgpu_vulkan_rt_instance_facts(const uint32_t *pairs, uint32_t count);
 void xgpu_vulkan_rt_texture_facts(const uint32_t *pairs, uint32_t count);
 /* Read (render thread): a given instance's (its index in the list given)

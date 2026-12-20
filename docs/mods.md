@@ -260,6 +260,47 @@ plays), and `debug.txt` and the console say why.
   ```
   mods: lightmap levels\test\bloodgulch\bloodgulch.bitmap of hd_lightmaps, BSP 0 (layout lm1-d5bf8b6495091587): accepted by the fingerprint check
   ```
+
+  A page holds light only up to white. A lightmap baked from a level's
+  light as it is (sunlit ground brighter than a white page) can keep the
+  light past white, with a line after the fingerprint in its layout file:
+
+  ```
+  lm1-d5bf8b6495091587
+  encoding rgbm
+  ```
+
+  Each page is then A8R8G8B8, its light its color times its alpha times 4,
+  in a page's units below white (Halo's gamma: a page's byte 255 is white),
+  so up to four times white. Without the line a page is as before (plain);
+  leave it out for such a lightmap, since a build from before encodings
+  refuses any line after the fingerprint. The words may be in either case.
+  A layout file with any other encoding is left out (the map's lightmap
+  drawn), as are RGBM pages of any other format, and with a renderer that
+  does not read them (the Vulkan renderer does; Metal draws the map's).
+
+  The structure's light past white shows wherever the frame is drawn in
+  half floats: with `display.hdr` "on", with "auto" on an HDR display, and
+  with `display.ray_traced_lighting` on, whose frame is drawn so on an SDR
+  display too and brought into its range by the camera. There the lightmap
+  pass's light goes on past white up to the dynamic lights' white (8 times
+  paper white's linear light), the textures multiply it, and the enhanced
+  dynamic lights add to it; wherever a colour would pass that white, it is
+  scaled down by its brightest channel, its hue kept. In any other frame
+  (8-bit or 16-bit SDR) the page's light is held at white the same way: the
+  level looks as the same lightmap held at white in 8-bit pages does. The
+  other draws that read a page decode it too: the specular lightmap's and
+  the reflection mask's passes and the transparent geometry's effects (as
+  textures 1 and 0) hold it at white; glass is blended, so it reads the
+  page as texture 2 but is held at white too, in any frame. With the
+  ray-traced lighting's still lane anchored to the lightmap (`HALO_PT=0`),
+  the anchor reads the light past white too, and so do lt2's other readers
+  of the page (the bake's alpha and audit, the glow measurement, the
+  probes' fill and the reflections): lt2's reflection of a surface can show
+  light the raster's held page does not.
+  A mod's lightmap taken while the map plays reaches it once the texture
+  cache next lets a texture go. (`port/linux/src/xgpu.h`,
+  `XGPU_TEXTURE_MODES_LIGHTMAP_RGBM`.)
 - Halo PC keeps the channels of a model shader's multipurpose maps and of
   the HUD's meters in another order than the Xbox. The game finds those
   bitmaps among the mod's and draws them in the Xbox's order, as it does for

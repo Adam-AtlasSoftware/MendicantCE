@@ -784,6 +784,10 @@ int xgpu_draw_derive(const struct xgpu_draw_facts *facts, int unlit, struct xgpu
 	if (facts->sample_mask && facts->samples > 1 && facts->alpha_test && !facts->blend)
 		derived->alpha_test_samples = (uint8_t)facts->samples;
 	derived->hdr = facts->hdr_target ? facts->hdr : 0;
+	/* (a mod's RGBM lightmap: the structure's lightmap pass's light past
+	white into the half floats, to the lights' white, lit or not) */
+	if (facts->hdr_target && facts->lightmap_rgbm && facts->environment && !facts->blend && !facts->immediate)
+		derived->hdr |= XGPU_HDR_LIGHTS;
 	/* (display.smooth_lightmaps: the structure's lightmap pass's lightmap,
 	lit or not) */
 	derived->lightmap_cubic = (uint8_t)(facts->smooth_lightmaps && facts->lightmap_stage && facts->environment &&
@@ -954,6 +958,7 @@ int xgpu_manifest_derive(const struct xgpu_manifest_draw *draw, const struct xgp
 	facts.smooth_lightmaps = settings->smooth_lightmaps;
 	facts.lightmap_stage = ((key->pixel.texture_modes >> 10) & 0x1f) == 1 /* PROJECT2D */ &&
 		key->pixel.sampler_type[2] == _xgpu_sampler_2d;
+	facts.lightmap_rgbm = xgpu_lightmap_rgbm_page(key->pixel.texture_modes, key->pixel.sampler_type[2]);
 	/* (d3d8_device.c's: the ray-traced lighting's light grid, its answer as
 	it is: XGPU_LT_GRID_LIT kept) */
 	facts.lt_grid = settings->light_model ? xgpu_draw_lt_grid(key->blend, key->blend_source, key->blend_destination,

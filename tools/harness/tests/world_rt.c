@@ -343,12 +343,18 @@ void const *world_rt_source_texture_now(struct world_rt_source_map const *map)
 	return world_rt_source_texture(map);
 }
 
-/* (the renderer's facts, #1699: no lightmap page's size, no object still;
-each handing's pairs there and within their bound) */
+/* (the renderer's facts, #1699: no lightmap page's size but the lightmap
+case's, no object still; each handing's pairs there and within their bound;
+the lightmap pages' sizes handed, the last's first pair) */
+static unsigned long lightmap_size, texture_evictions;
+static int sizes_sendings, size_reads, rgbm_taken;
+static unsigned int size_sent[2];
+
 unsigned long world_rt_source_lightmap_size(struct world_rt_source_map const *map)
 {
 	(void)map;
-	return 0;
+	size_reads++;
+	return lightmap_size;
 }
 
 int world_rt_source_still(long object_index)
@@ -383,6 +389,12 @@ void halo_world_rt_facts(unsigned int kind, unsigned int const *pairs, unsigned 
 		"facts %u, %lu of them", kind, count);
 	if (kind == WORLD_RT_FACTS_INSTANCES)
 		facts_handed = (long)count;
+	if (kind == WORLD_RT_FACTS_TEXTURES)
+	{
+		sizes_sendings++;
+		size_sent[0] = pairs[0];
+		size_sent[1] = pairs[1];
+	}
 }
 
 /* (a light's gel's cube map: none loaded here) */
@@ -399,7 +411,12 @@ unsigned long world_rt_source_image(unsigned int image)
 
 unsigned long world_rt_source_texture_evictions(void)
 {
-	return 0;
+	return texture_evictions;
+}
+
+int world_rt_source_lightmap_rgbm_taken(void)
+{
+	return rgbm_taken;
 }
 
 short world_rt_source_definition(long definition, float sphere[4], int *item)
@@ -1222,6 +1239,57 @@ static void named_case(void)
 	CHECK(!world_rt_material_named(tag, 0, 0), "a material with the pass off");
 }
 
+/* a lightmap page's size, sent once a map; again only where its encoding
+changed (a mod's RGBM lightmap taken or let go of, world_rt.h's
+WORLD_RT_LIGHTMAP_RGBM), looked for after the texture cache let a texture
+go */
+static void lightmap_case(void)
+{
+	unsigned int slot;
+	int reads;
+
+	render_on = 1;
+	lightmap_size = 64u | 32u << 16;
+	world_rt_frame(1);
+	slot = carried[0].lightmap;
+	CHECK(slot && sizes_sendings == 1 && size_sent[0] == slot && size_sent[1] == lightmap_size,
+		"the lightmap page's size: %d sendings, slot %u (%u), %#x", sizes_sendings, size_sent[0], slot, size_sent[1]);
+	reads = size_reads;
+	world_rt_frame(2);
+	texture_evictions++;
+	world_rt_frame(3);
+	CHECK(sizes_sendings == 1, "the size sent again: %d", sizes_sendings);
+	/* (no RGBM lightmap taken, as with stock: no page's size read again as the cache lets a texture go) */
+	CHECK(size_reads == reads, "the sizes read again with no RGBM lightmap taken: %d", size_reads - reads);
+	lightmap_size |= WORLD_RT_LIGHTMAP_RGBM;
+	texture_evictions++;
+	world_rt_frame(4);
+	CHECK(sizes_sendings == 1 && size_reads == reads, "an encoding looked for with none taken: %d, %d", sizes_sendings,
+		size_reads - reads);
+	/* (a mod's RGBM lightmap taken: seen once the cache lets a texture go) */
+	rgbm_taken = 1;
+	world_rt_frame(5);
+	CHECK(sizes_sendings == 1, "sent again with no texture let go of: %d", sizes_sendings);
+	texture_evictions++;
+	world_rt_frame(6);
+	CHECK(sizes_sendings == 2 && size_sent[0] == slot && size_sent[1] == lightmap_size,
+		"the RGBM page's encoding not sent: %d, %#x", sizes_sendings, size_sent[1]);
+	texture_evictions++;
+	world_rt_frame(7);
+	CHECK(sizes_sendings == 2, "sent again unchanged: %d", sizes_sendings);
+	/* (let go of: plain again) */
+	lightmap_size &= ~WORLD_RT_LIGHTMAP_RGBM;
+	texture_evictions++;
+	world_rt_frame(8);
+	CHECK(sizes_sendings == 3 && size_sent[1] == lightmap_size, "the plain page's encoding not sent: %d",
+		sizes_sendings);
+	/* (a size that is not the page's encoding's change: the size as it was sent, as before) */
+	lightmap_size = 128u | 64u << 16;
+	texture_evictions++;
+	world_rt_frame(9);
+	CHECK(sizes_sendings == 3, "another size sent: %d", sizes_sendings);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -1242,6 +1310,8 @@ int main(int argc, char **argv)
 		order_case();
 	else if (!strcmp(name, "named"))
 		named_case();
+	else if (!strcmp(name, "lightmap"))
+		lightmap_case();
 	else
 		return 2;
 	return 0;

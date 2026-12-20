@@ -791,6 +791,9 @@ static struct
 	/* (the lightmap pages' sizes by texture slot, _TEXTURE_FACTS: kept here
 	too, for a hit table made after they came) */
 	uint32_t lightmap_sizes[SCENE_TEXTURE_SLOTS];
+	/* ...and their encodings (1 a mod's RGBM page: scene_records.glsl's
+	SCENE_TEXTURE_LIGHTMAP_ENCODING) */
+	uint32_t lightmap_encodings[SCENE_TEXTURE_SLOTS];
 	struct scene_changes changes;
 	uint32_t *records;
 	uint64_t records_version;
@@ -1553,6 +1556,20 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
 
 /* ---------- what a hit reads */
 
+/* a new hit table's first words: its records zeroed, and each texture slot's
+lightmap size and encoding (known before the table is) in its own */
+static void rt_hit_words_first(uint32_t *words)
+{
+	uint32_t slot;
+
+	memset(words, 0, (size_t)RT_HIT_DATA * 4u);
+	for (slot = 0; slot < SCENE_TEXTURE_SLOTS; slot++)
+	{
+		words[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
+		words[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_ENCODING] = rt.lightmap_encodings[slot];
+	}
+}
+
 /* room for count more words in the hit table (made with its records the
 first time: a larger one copied from its words, the old let go of once
 the GPU is done with it); where they start, 0 if there is none */
@@ -1586,13 +1603,7 @@ static uint32_t rt_hit_room(uint32_t count)
 		uint32_t *dst = (uint32_t *)buffer.mapped;
 
 		if (first)
-		{
-			uint32_t slot;
-
-			memset(dst, 0, (size_t)RT_HIT_DATA * 4u);
-			for (slot = 0; slot < SCENE_TEXTURE_SLOTS; slot++)
-				dst[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
-		}
+			rt_hit_words_first(dst);
 		else
 		{
 			memcpy(dst, rt.hit_words, (size_t)rt.hit_used * 4u);
@@ -1627,13 +1638,7 @@ static uint32_t rt_hit_room(uint32_t count)
 				return 0;
 			}
 			if (first)
-			{
-				uint32_t slot;
-
-				memset(grown, 0, (size_t)RT_HIT_DATA * 4u);
-				for (slot = 0; slot < SCENE_TEXTURE_SLOTS; slot++)
-					grown[SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE] = rt.lightmap_sizes[slot];
-			}
+				rt_hit_words_first(grown);
 		}
 		rt.hit_words = grown;
 		rt.hit_uma_direct = 0;
@@ -9798,12 +9803,20 @@ void xgpu_vulkan_rt_texture_facts(const uint32_t *pairs, uint32_t count)
 	for (index = 0; index < count && index < XGPU_WORLD_RT_TEXTURES; index++)
 	{
 		uint32_t slot = pairs[2u * index], size = pairs[2u * index + 1u];
+		/* (its top bit a mod's RGBM page: world_rt.h's WORLD_RT_LIGHTMAP_RGBM,
+		into the slot's encoding word) */
+		uint32_t encoding = size >> 31;
 
 		if (!slot || slot >= SCENE_TEXTURE_SLOTS)
 			continue;
+		size &= 0x7FFFFFFFu;
 		rt.lightmap_sizes[slot] = size;
+		rt.lightmap_encodings[slot] = encoding;
 		if (rt.hit_words)
+		{
 			rt_hit_write(SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_SIZE, &size, 1);
+			rt_hit_write(SCENE_TEXTURE_AT + slot * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_LIGHTMAP_ENCODING, &encoding, 1);
+		}
 	}
 }
 
@@ -9829,6 +9842,7 @@ static void rt_facts_forget(void)
 	memset(rt.held, 0, sizeof(rt.held));
 	rt.held_count = 0;
 	memset(rt.lightmap_sizes, 0, sizeof(rt.lightmap_sizes));
+	memset(rt.lightmap_encodings, 0, sizeof(rt.lightmap_encodings));
 	xgpu_vulkan_lt_lights_forget();
 	/* (lt2's lights too: their still set and grid, the map's) */
 	xgpu_vulkan_lt2_lights_forget();

@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 import lightmap_fingerprint  # noqa: E402
 
 CASES = ["fingerprint-matches", "fingerprint-differs", "fingerprint-stable", "pictures-same-layout",
-         "pictures-pc-sizes", "pictures-other-layout", "per-bsp", "held-textures"]
+         "pictures-pc-sizes", "pictures-other-layout", "per-bsp", "held-textures", "layout-encoding", "rgbm-taken",
+         "rgbm-format", "rgbm-renderer", "encoding-unknown"]
 NEGATIVE_CONTROLS = {
     # the size check alone: another layout's pictures at the map's sizes were taken
     "sizes-only": (("\t\t\tif (correlation < MOD_LIGHTMAP_MINIMUM_CORRELATION)", "\t\t\tif (0)"),
@@ -32,6 +33,38 @@ NEGATIVE_CONTROLS = {
     # a fingerprint blind to the corners' coordinates
     "no-corners": (("\t\t\t\t\tfingerprint_word(&hash, lightmap_coordinate(vertices + vertex * lightmap_vertex_size, 0));\n",
                     ""), "fingerprint-stable"),
+    # an encoding not known taken as plain: an older build's misreading of a newer mod's pages
+    "unknown-encoding-plain": (("\t\tif (index == NUMBER_OF_MOD_LIGHTMAP_ENCODINGS)\n\t\t{\n\t\t\treturn FALSE;",
+                                "\t\tif (index == NUMBER_OF_MOD_LIGHTMAP_ENCODINGS)\n\t\t{\n\t\t\tindex = 0;"),
+                               "layout-encoding"),
+    # the word after the fingerprint not checked for a space: a 17th digit read as nothing
+    "no-separator": (("\tif (cursor < size && bytes[cursor] != ' ' && bytes[cursor] != '\\t' && bytes[cursor] != '\\r' && "
+                      "bytes[cursor] != '\\n')\n\t{\n\t\treturn FALSE;", "\tif (0)\n\t{\n\t\treturn FALSE;"),
+                     "layout-encoding"),
+    # the encoding's name looked for on the next line
+    "next-line": (("\t\twhile (cursor < size && (bytes[cursor] == ' ' || bytes[cursor] == '\\t'))\n\t\t\tcursor++;\n\t\tstart",
+      "\t\twhile (cursor < size && (bytes[cursor] == ' ' || bytes[cursor] == '\\t' || bytes[cursor] == '\\n'))\n"
+      "\t\t\tcursor++;\n\t\tstart"), "layout-encoding"),
+    # the encoding's words' letters compared in their case
+    "case-blind": (("\t\tif (letter >= 'A' && letter <= 'Z')\n", "\t\tif (0)\n"), "layout-encoding"),
+    # a name matched by its first letters (rgb as rgbm)
+    "prefix": (("\tif (strlen(word) != length)\n\t\treturn FALSE;\n", ""), "layout-encoding"),
+    # the encoding's line not the last: anything after it
+    "trailing-words": (("\tfor (; cursor < size; cursor++)\n\t{\n\t\tif (bytes[cursor] != ' '",
+                        "\tfor (; cursor < size && 0; cursor++)\n\t{\n\t\tif (bytes[cursor] != ' '"), "layout-encoding"),
+    # the RGBM pages' format not checked: R5G6B5 pages read as RGBM
+    "rgbm-any-format": ((" && made->bitmaps[page].format == LIGHTMAP_RGBM_FORMAT; page++)", "; page++)"), "rgbm-format"),
+    # the renderer not asked: a backend that cannot read them draws the pages misread
+    "rgbm-any-renderer": (("\t\t\telse if (!halo_lightmap_rgbm_drawn())", "\t\t\telse if (0)"), "rgbm-renderer"),
+    # the encoding not kept as the lightmap is taken: drawn plain
+    "encoding-dropped": (("\tmade->encoding = encoding;\n", ""), "rgbm-taken"),
+    # a lightmap taken not told (world_rt.c would never look for an encoding's change), or every one's told
+    "taken-not-kept": (("\tif (encoding != _mod_lightmap_encoding_plain)\n\t\tlightmap_encoded_taken = TRUE;\n", ""), "rgbm-taken"),
+    "taken-any": (("\tif (encoding != _mod_lightmap_encoding_plain)\n\t\tlightmap_encoded_taken = TRUE;\n",
+                   "\tlightmap_encoded_taken = TRUE;\n"), "rgbm-format"),
+    # every mod bitmap's encoding the last taken's
+    "encoding-any-bitmap": (("\treturn made ? made->encoding : _mod_lightmap_encoding_plain;",
+                             "\treturn _mod_lightmap_encoding_rgbm;"), "rgbm-taken"),
 }
 
 MODS_HEADER = read("port/linux/game/mods.h")
@@ -46,15 +79,19 @@ def generated(fault=None):
     structures += "".join(structure(group, name) + "\n" for name in
                           ["bitmap_data", "bitmap_group_sprite", "bitmap_group_sequence", "bitmap_group"])
     code = "".join(line + "\n" for line in re.findall(r"^#define MOD_LIGHTMAP_\w+ .*$", MODS_HEADER, re.M))
+    code += enum_with(MODS_HEADER, "_mod_lightmap_encoding_rgbm") + "\n"
     code += LIGHTMAPS[LIGHTMAPS.index("/* ---------- constants */"):]
     code += enum_with(LOADER, "_bitmap_swizzled_bit") + "\n"
     code += LOADER[LOADER.index("/* bitmap_group.c's usages"):LOADER.index("/* the HUD's digits' tag")]
     code += re.search(r"^#define MAXIMUM_LAYOUT_FILE_SIZE .*$", LOADER, re.M).group(0) + "\n"
+    code += re.search(r"^#define LIGHTMAP_RGBM_FORMAT .*$", LOADER, re.M).group(0) + "\n"
     code += "".join(structure(LOADER, name) + "\n" for name in ["mod_bitmap", "hud_placement_scale",
                                                                 "mod_bitmap_override"])
     code += LOADER[LOADER.index("static struct\n{\n\t/* by the map's tag"):LOADER.index("} mod_bitmaps_globals;") + 22]
+    code += "\nstatic boolean lightmap_encoded_taken;\n"
     code += "\n" + "\n".join(function(LOADER, name) for name in [
-        "mod_bitmap_free", "override_get", "bitmap_plug", "bitmap_forget", "bitmaps_scale_find",
+        "mod_bitmap_free", "override_get", "bitmap_of", "mod_bitmaps_lightmap_encoding", "mod_bitmaps_lightmap_rgbm_taken", "bitmap_plug", "bitmap_forget",
+        "bitmaps_scale_find",
         "lightmap_layout_differs", "map_page_read", "lightmap_pictures_differ", "layout_file_read", "lightmap_decide",
         "lightmaps_decide", "bitmaps_played_count", "mod_bitmaps_structure_bsp_read", "mod_bitmaps_waiting_count"]) + "\n"
     if fault:

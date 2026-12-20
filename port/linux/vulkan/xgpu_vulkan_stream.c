@@ -2741,6 +2741,16 @@ static void pixel_program_convert(const struct xgpu_stream_pixel_program *wire, 
 	program->hdr = wire->hdr;
 }
 
+/* a pipeline's pixel program as the emitter takes it: its definition's,
+with its key's bits that are not sent apart (its material maps and its RGBM
+lightmap pages: xgpu_shader.h) */
+static void pipeline_pixel_program(const struct xgpu_stream_pipeline_define *definition, struct xgpu_pixel_program *pixel)
+{
+	pixel_program_convert(&definition->pixel_program, pixel);
+	pixel->material_maps = xgpu_pixel_program_material_maps(pixel, definition->key.pixel.texture_modes);
+	pixel->lightmap_rgbm = xgpu_pixel_program_lightmap_rgbm(definition->key.pixel.texture_modes);
+}
+
 /* debug.gpu_dump_shaders (HALO_VULKAN_SHADERS) writes each module into its
 folder as it is made */
 static void shader_dump(const char *name, const struct xgpu_spirv_module *module)
@@ -2861,8 +2871,7 @@ static int interlocked(const struct xgpu_stream_pipeline_define *definition)
 		(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
 		key->stencil_pass != XGPU_STENCIL_KEEP))
 		return 0;
-	pixel_program_convert(&definition->pixel_program, &pixel);
-	pixel.material_maps = xgpu_pixel_program_material_maps(&pixel, definition->key.pixel.texture_modes);
+	pipeline_pixel_program(definition, &pixel);
 	return !xgpu_pixel_program_depth_stage(&pixel);
 }
 
@@ -3080,8 +3089,7 @@ static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_str
 		constants_read_set(entry, module.constants_read);
 	}
 	free(program);
-	pixel_program_convert(&definition->pixel_program, &pixel);
-	pixel.material_maps = xgpu_pixel_program_material_maps(&pixel, definition->key.pixel.texture_modes);
+	pipeline_pixel_program(definition, &pixel);
 	pixel.rt_reflection = entry->rt_reflection;
 	/* (a deferred decal's colour as Halo's: no light of the grid's, no
 	display.hdr shaping, the compose's light and the tone map after) */
@@ -11332,6 +11340,16 @@ static int stream_fence_ready(void *context, uint64_t fence)
 	return xgpu_vulkan_fence_ready(fence);
 }
 
+/* INITIALIZE's answer's hdr (xgpu_stream.h's XGPU_STREAM_HDR_*): display.hdr
+(the half floats, the draws' tags blended in their shaders, reading the
+pixels they draw over, the tone map in place) where the device reads its
+colour attachments, the desktop's; and a mod's RGBM lightmap pages read
+(xgpu_spirv.c's sample) always */
+static uint8_t stream_hdr_capabilities(void)
+{
+	return (uint8_t)((stream.capabilities.color_read != 0 ? XGPU_STREAM_HDR_DISPLAY : 0) | XGPU_STREAM_HDR_LIGHTMAP_RGBM);
+}
+
 static void stream_initialize(void *context, struct xgpu_stream_capabilities *capabilities)
 {
 	(void)context;
@@ -11356,10 +11374,7 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 	/* (the lights' block and cells are made with the device) */
 	capabilities->dynamic_lights = 1;
 	capabilities->dynamic_lights_preparable = 1;
-	/* (display.hdr: the half floats, the draws' tags blended in their
-	shaders, reading the pixels they draw over, the tone map in place:
-	where the device reads its colour attachments, the desktop's) */
-	capabilities->hdr = stream.capabilities.color_read != 0;
+	capabilities->hdr = stream_hdr_capabilities();
 	/* (display.ambient_occlusion "ray_traced": xgpu_vulkan_rt.c) */
 	capabilities->ray_queries = (uint8_t)((stream.capabilities.ray_queries != 0) |
 		(stream.capabilities.pt_recommended ? 2 : 0));

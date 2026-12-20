@@ -174,6 +174,11 @@ symbols in this file:
 #include "draw_bounds.h" /* port: port/linux/game/draw_bounds.c */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
 int lt_lights_skip_fake_volume_cone(void const *shader); /* port: port/linux/game/lt_lights.c */
+/* port: a lightmap page set to a texture, and how its texels hold its light
+(port/linux/game/mod_bitmaps.c: a mod's RGBM page, docs/mods.md), told to
+the renderer (port/linux/src/d3d8_device.c) */
+long mod_bitmaps_lightmap_encoding(struct bitmap_data const *bitmap);
+void halo_lightmap_page(int stage, long encoding);
 /* port: a static BSP glass or water group's bounds (below) */
 static boolean transparent_structure_bounds(struct transparent_geometry_group const *group, real bounds[2][3]);
 
@@ -1767,6 +1772,7 @@ void rasterizer_transparent_geometry_group_draw(
 
 								/* stage 0 comes from the geometry group, not from the shader */
 								rasterizer_set_texture_bitmap_data(0, group->lightmap);
+								halo_lightmap_page(0, mod_bitmaps_lightmap_encoding(group->lightmap)); /* port: (its texels' encoding) */
 								SetTextureStageStateSmart(0, D3DTSS_ADDRESSU,
 									TEST_FLAG(shader_effect->primary_map_flags,
 										_shader_effect_map_u_clamp_bit) ?
@@ -3616,6 +3622,7 @@ void rasterizer_transparent_geometry_group_draw(
 								if (group->lightmap)
 								{
 									rasterizer_set_texture_bitmap_data(2, group->lightmap);
+									halo_lightmap_page(2, mod_bitmaps_lightmap_encoding(group->lightmap)); /* port: (its texels' encoding) */
 									SetTextureStageStateSmart(2, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
 									SetTextureStageStateSmart(2, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
 									SetTextureStageStateSmart(2, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);

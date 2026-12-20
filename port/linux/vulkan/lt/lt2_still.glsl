@@ -711,13 +711,20 @@ bool lt2_still_lightmap_page(uint mesh, uint triangle, out uint slot, out vec2 s
     return true;
 }
 
+// an RGBM page's range: its light its colour x its alpha x this, in a plain page's units (xgpu.h's
+// XGPU_LIGHTMAP_RGBM_RANGE)
+#define LT2_LIGHTMAP_RGBM_RANGE 4.0
+
 // the page's light at lightmap coordinates st, E / pi in the compose's linear space: its texel as the lightmap pass
-// samples it (bilinear, clamped to the page), ^2.2
+// samples it (bilinear, clamped to the page), ^2.2; a mod's RGBM page (the slot's encoding word,
+// scene_records.glsl's SCENE_TEXTURE_LIGHTMAP_ENCODING) decoded, its light past white kept
 vec3 lt2_still_lightmap_sample(uint slot, vec2 size, vec2 st)
 {
     st = clamp(st, 0.5 / size, vec2(1.0) - 0.5 / size);
-    vec3 t = textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0).rgb;
-    return pow(clamp(t, vec3(0.0), vec3(1.0)), vec3(2.2));
+    vec4 t = textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0);
+    if (table.words[pass.scene_at.x + slot * 2u + 1u] == 1u)
+        return pow(clamp(t.rgb * (t.a * LT2_LIGHTMAP_RGBM_RANGE), vec3(0.0), vec3(LT2_LIGHTMAP_RGBM_RANGE)), vec3(2.2));
+    return pow(clamp(t.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
 }
 
 // the lightmap's light at barycentrics bary (1 - u - v, u, v) of a triangle; false none
